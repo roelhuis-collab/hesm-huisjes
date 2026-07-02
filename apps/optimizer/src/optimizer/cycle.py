@@ -37,7 +37,7 @@ from src.connectors.openmeteo import HourlyForecast, OpenMeteoClient
 from src.connectors.resideo import resideo_client
 from src.connectors.shelly import shelly_client
 from src.connectors.weheat import weheat_client
-from src.connectors.zonneplan import zonneplan_client
+from src.connectors.zonneplan import ZonneplanStatus, is_using_mock_zonneplan, zonneplan_client
 from src.optimizer.dispositie import (
     SITE_CONFIG_DEFAULT,
     TARIFF,
@@ -478,10 +478,24 @@ async def _run_dispositie(
 
     interval_start = _quarter_interval_start(state_input.timestamp)
 
-    # Surplus: prefer P1-active_power_w, fallback naar Growatt-derived schatting.
+    # P1 source precedence: HomeWizard (LAN, if tunnel up) → Zonneplan-real
+    # (cloud P1 net-power, once bootstrapped) → None (Growatt-fallback + safe_mode).
+    # Zonneplan-mock is deliberately not trusted as a P1 source — safe_mode must
+    # remain until a real meter reading is available.
+    zonneplan: ZonneplanStatus | None = gathered.get("zonneplan")
+    if hw and hw.active_power_w is not None:
+        p1_power_w: float | None = float(hw.active_power_w)
+        p1_captured_at: datetime | None = hw.captured_at
+    elif zonneplan is not None and not is_using_mock_zonneplan():
+        p1_power_w = float(zonneplan.active_power_w)
+        p1_captured_at = zonneplan.captured_at
+    else:
+        p1_power_w = None
+        p1_captured_at = None
+
     snapshot = build_surplus_snapshot(
-        p1_active_power_w=float(hw.active_power_w) if hw and hw.active_power_w is not None else None,
-        p1_captured_at=hw.captured_at if hw else None,
+        p1_active_power_w=p1_power_w,
+        p1_captured_at=p1_captured_at,
         pv_power_w=state_input.pv_power,
         house_load_w=state_input.house_load,
         now=state_input.timestamp,

@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from src.connectors.homewizard import P1MeterReading
+from src.connectors.zonneplan import ZonneplanStatus
 from src.optimizer import cycle
 from src.optimizer.dispositie import Disposition
 from src.optimizer.dispositie_providers import (
@@ -275,6 +276,104 @@ async def test_run_dispositie_no_safe_mode_when_fresh_p1_and_spot(
     assert decision.safe_mode is False
     assert "safe_mode" not in decision.rationale.lower()
     assert decision.forecast_surplus_kwh == pytest.approx(1.0, abs=1e-3)
+
+
+def _zonneplan_status(*, active_power_w: float, now: datetime, pv_power_w: float = 4500.0) -> ZonneplanStatus:
+    return ZonneplanStatus(
+        captured_at=now,
+        active_power_w=active_power_w,
+        total_import_kwh=5000.0,
+        total_export_kwh=3000.0,
+        tariff_all_in_eur_kwh=0.28,
+        feedin_all_in_eur_kwh=0.18,
+        pv_power_w=pv_power_w,
+        pv_yield_today_kwh=12.0,
+    )
+
+
+async def test_run_dispositie_uses_zonneplan_p1_when_homewizard_missing_and_zonneplan_real(
+    fake_db: FakeFirestore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HomeWizard tunnel down + Zonneplan bootstrapped ⇒ Zonneplan levert P1, geen safe_mode."""
+    monkeypatch.setattr(cycle, "_SPOT_PROVIDER", _FakeSpotProvider(return_value=0.10))
+    monkeypatch.setattr(cycle, "is_using_mock_zonneplan", lambda: False)
+
+    now = datetime(2027, 6, 15, 12, 0)
+    gathered: dict[str, Any] = {
+        "homewizard": None,
+        "zonneplan": _zonneplan_status(active_power_w=-4000.0, now=now),
+        "weather": None,
+        "prices": None,
+        "weheat": None,
+        "resideo": None,
+        "shelly": None,
+        "growatt": None,
+    }
+
+    decision = await cycle._run_dispositie(_make_state_input(now=now), gathered)
+
+    assert decision is not None
+    assert decision.safe_mode is False
+    assert decision.forecast_surplus_kwh == pytest.approx(1.0, abs=1e-3)
+
+
+async def test_run_dispositie_keeps_safe_mode_when_zonneplan_is_mock(
+    fake_db: FakeFirestore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HomeWizard down + Zonneplan mock ⇒ growatt_fallback + safe_mode blijft aan."""
+    monkeypatch.setattr(cycle, "_SPOT_PROVIDER", _FakeSpotProvider(return_value=0.10))
+    monkeypatch.setattr(cycle, "is_using_mock_zonneplan", lambda: True)
+
+    now = datetime(2027, 6, 15, 12, 0)
+    gathered: dict[str, Any] = {
+        "homewizard": None,
+        "zonneplan": _zonneplan_status(active_power_w=-4000.0, now=now),
+        "weather": None,
+        "prices": None,
+        "weheat": None,
+        "resideo": None,
+        "shelly": None,
+        "growatt": None,
+    }
+
+    decision = await cycle._run_dispositie(_make_state_input(now=now), gathered)
+
+    assert decision is not None
+    assert decision.safe_mode is True
+    assert "ontbreekt" in decision.rationale.lower() or "stale" in decision.rationale.lower()
+    assert "growatt_fallback" in decision.rationale
+
+
+async def test_run_dispositie_prefers_homewizard_over_zonneplan(
+    fake_db: FakeFirestore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Beide P1-bronnen aanwezig ⇒ HomeWizard (LAN, lager latency) wint."""
+    monkeypatch.setattr(cycle, "_SPOT_PROVIDER", _FakeSpotProvider(return_value=0.10))
+    monkeypatch.setattr(cycle, "is_using_mock_zonneplan", lambda: False)
+
+    now = datetime(2027, 6, 15, 12, 0)
+    gathered: dict[str, Any] = {
+        # HomeWizard: 8 kW export (surplus = 2.0 kWh)
+        "homewizard": _hw_reading(age_seconds=3, active_power_w=-8000.0, now=now, export_kwh=1000.0),
+        # Zonneplan: 4 kW export (surplus = 1.0 kWh) — moet genegeerd worden
+        "zonneplan": _zonneplan_status(active_power_w=-4000.0, now=now),
+        "weather": None,
+        "prices": None,
+        "weheat": None,
+        "resideo": None,
+        "shelly": None,
+        "growatt": None,
+    }
+
+    decision = await cycle._run_dispositie(_make_state_input(now=now), gathered)
+
+    assert decision is not None
+    assert decision.safe_mode is False
+    # HomeWizard's 8 kW wint, niet Zonneplan's 4 kW.
+    assert decision.forecast_surplus_kwh == pytest.approx(2.0, abs=1e-3)
 
 
 # ---------------------------------------------------------------------------
