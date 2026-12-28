@@ -10,26 +10,17 @@ Endpoints
   PUT  /policy                — update policy (Layer 1+2)
   POST /learning/respond      — user accepted/dismissed activation prompt
   POST /override              — temporary manual override
+  DELETE /override            — end all overrides
   GET  /health                — liveness probe (no auth)
 
 Auth model
 ----------
-* ``/health`` is unauthenticated and returns 200 unconditionally.
+* ``/health`` is unauthenticated and reveals nothing but liveness.
 * Cloud Scheduler endpoints (``/optimize``, ``/jobs/learning-check``) require
-  a Google OIDC ID token in the ``Authorization`` header. Cloud Scheduler
-  attaches one automatically when configured with an OIDC token; we verify
-  it with ``google-auth`` and reject anything else.
-* User endpoints (``/policy``, ``/chat``, ``/override``, ``/learning/respond``)
-  expect a Firebase ID token. PR11 adds the Firebase Auth wiring on the
-  frontend; until then those endpoints return 401.
-
-Wiring status
--------------
-The optimizer cycle and AI chat depend on connectors and modules that land
-in later PRs (``optimizer.v0``, ``connectors.weheat`` etc., ``ai.claude``).
-Until those exist, this module returns HTTP 503 with a clear message
-pointing at the missing PR. ``/policy``, ``/health``, ``/learning-check``
-and ``/override`` work today.
+  a Google OIDC ID token from the scheduler service account.
+* Every other endpoint requires a Firebase ID token carrying the ``owner``
+  custom claim. Only ``scripts/create_owner.py`` can grant that claim, so
+  signing up for a Firebase account gives no access.
 """
 
 from __future__ import annotations
@@ -38,17 +29,19 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import firebase_admin
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from src.connectors.resideo import is_using_mock_resideo
 from src.jobs.learning_check import handle_activation_response, run_daily_check
-from src.optimizer.policy import Policy, Strategy, StrategyWeights
-from src.state.firestore import get_policy, save_policy
+from src.optimizer.policy import Policy, Strategy, StrategyWeights, TempBand
+from src.state.firestore import get_heating_control, get_policy, save_heating_control, save_policy
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
 log = logging.getLogger("hesm")
@@ -104,7 +97,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["authorization", "content-type"],
     expose_headers=["x-cloud-trace-context"],
     max_age=600,
@@ -159,37 +152,38 @@ def verify_scheduler_token(authorization: str | None) -> None:
         raise HTTPException(status_code=403, detail="email not allowed")
 
 
+def verify_owner(authorization: str | None = Header(default=None)) -> None:
+    """Accept only Firebase ID tokens with the ``owner`` claim. Fails closed."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing bearer token")
+
+    from firebase_admin import auth as fb_auth
+
+    try:
+        claims: dict[str, Any] = fb_auth.verify_id_token(authorization.split(None, 1)[1].strip())
+    except Exception as exc:
+        log.warning("owner auth: token rejected (%s)", type(exc).__name__)
+        raise HTTPException(status_code=401, detail="invalid token") from exc
+    if claims.get("owner") is not True:
+        raise HTTPException(status_code=403, detail="not the owner of this home")
+
+
+OWNER_ONLY = [Depends(verify_owner)]
+
+
 # ---------------------------------------------------------------------------
-# Health + version
+# Health
 # ---------------------------------------------------------------------------
 
 
 @app.get("/health")
-async def health() -> dict[str, Any]:
-    """Liveness probe. Never authenticated. Cheap."""
-    return {
-        "status": "ok",
-        "service": "hesm-optimizer",
-        "wiring": {
-            # Connector flags reflect whether *something* is wired (real or
-            # mock); the real-vs-mock split is exposed in /health.connectors.
-            "firestore": True,
-            "homewizard_connector": True,
-            "entsoe_connector": True,
-            "openmeteo_connector": True,
-            "weheat_connector": True,        # PR6 (real when WEHEAT_REFRESH_TOKEN set)
-            "resideo_connector": True,       # PR7 (real when RESIDEO_* env vars set)
-            "shelly_connector": True,        # PR12 (mock until dompelaar installed)
-            "growatt_connector": True,       # PR9 (fallback only — Zonneplan is primary PV)
-            "zonneplan_connector": True,     # PR9-new (real when ZONNEPLAN_* env vars set)
-            "ai_chat": True,                 # PR10
-            "optimizer_v0": True,            # PR13
-        },
-    }
+async def health() -> dict[str, str]:
+    """Liveness probe. Source status lives in Firestore ``live/current``."""
+    return {"status": "ok", "service": "hesm-optimizer"}
 
 
 # ---------------------------------------------------------------------------
-# Optimization loop — wiring deferred
+# Optimization loop
 # ---------------------------------------------------------------------------
 
 
@@ -197,20 +191,15 @@ async def health() -> dict[str, Any]:
 async def optimize(authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Run one 15-min optimization cycle. Triggered by Cloud Scheduler.
 
-    Pipeline:
-      1. Read policy + activation status from Firestore.
-      2. Gather state from every device + data connector in parallel.
-      3. Compute the plan via ``optimizer.v0.plan_next_quarter``.
-      4. Apply the plan to devices (clamped to Layer-1 limits).
-      5. Persist a state snapshot + decision to Firestore.
+    See ``optimizer/cycle.py`` for the steps and safety rules.
     """
     verify_scheduler_token(authorization)
 
     from src.optimizer.cycle import run_cycle
 
-    plan = await run_cycle()
-    log.info("optimize: %s — %s", plan.tag, plan.reason)
-    return {"status": "ok", "tag": plan.tag, "reason": plan.reason}
+    decision = await run_cycle()
+    log.info("optimize: [%s] %s — %s", decision.status, decision.tag, decision.reason)
+    return {"status": "ok", "tag": decision.tag, "control": decision.status}
 
 
 # ---------------------------------------------------------------------------
@@ -225,7 +214,7 @@ async def learning_check(authorization: str | None = Header(default=None)) -> di
 
 
 # ---------------------------------------------------------------------------
-# AI chat — wiring deferred
+# AI chat
 # ---------------------------------------------------------------------------
 
 
@@ -233,7 +222,7 @@ class ChatRequest(BaseModel):
     messages: list[dict[str, Any]]
 
 
-@app.post("/chat")
+@app.post("/chat", dependencies=OWNER_ONLY)
 async def chat(req: ChatRequest) -> StreamingResponse:
     """Stream a Claude-backed reply as Server-Sent Events.
 
@@ -256,12 +245,31 @@ async def chat(req: ChatRequest) -> StreamingResponse:
     )
 
 
+async def _run_cycle_now() -> str | None:
+    """Carry out a user's instruction right away instead of at the next quarter.
+
+    An explicit instruction outranks a pause after a manual thermostat change
+    and the minimum time between changes, so both are cleared first.
+    """
+    from src.optimizer.cycle import run_cycle
+
+    try:
+        control = get_heating_control()
+        control.paused_until = None
+        control.changed_at = None
+        save_heating_control(control)
+        return (await run_cycle()).status
+    except Exception as exc:
+        log.error("user action: immediate cycle failed: %s", exc)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Policy CRUD — fully wired
 # ---------------------------------------------------------------------------
 
 
-@app.get("/policy")
+@app.get("/policy", dependencies=OWNER_ONLY)
 async def policy_get() -> dict[str, Any]:
     return get_policy().to_firestore()
 
@@ -272,9 +280,11 @@ class PolicyUpdate(BaseModel):
     ] | None = None
     custom_weights: dict[str, float] | None = None
     limits: dict[str, Any] | None = None
+    comfort_setpoint_c: float | None = None
+    heating_control_enabled: bool | None = None
 
 
-@app.put("/policy")
+@app.put("/policy", dependencies=OWNER_ONLY)
 async def policy_put(update: PolicyUpdate) -> dict[str, Any]:
     policy: Policy = get_policy()
 
@@ -286,14 +296,26 @@ async def policy_put(update: PolicyUpdate) -> dict[str, Any]:
 
     if update.limits:
         for key, value in update.limits.items():
-            if hasattr(policy.limits, key):
+            if key in ("living_room", "bedroom", "bathroom"):
+                setattr(policy.limits, key, TempBand(float(value["min_c"]), float(value["max_c"])))
+            elif hasattr(policy.limits, key):
                 setattr(policy.limits, key, value)
 
-    errors = policy.limits.validate()
+    if update.comfort_setpoint_c is not None:
+        policy.comfort_setpoint_c = update.comfort_setpoint_c
+
+    if update.heating_control_enabled is not None:
+        if update.heating_control_enabled and is_using_mock_resideo():
+            raise HTTPException(status_code=409, detail="De thermostaat is nog niet gekoppeld.")
+        policy.heating_control_enabled = update.heating_control_enabled
+
+    errors = policy.validate()
     if errors:
         raise HTTPException(status_code=400, detail={"validation_errors": errors})
 
     save_policy(policy)
+    if update.heating_control_enabled is not None:
+        await _run_cycle_now()
     return {"status": "ok", "policy": policy.to_firestore()}
 
 
@@ -306,32 +328,43 @@ class ActivationResponse(BaseModel):
     accepted: bool
 
 
-@app.post("/learning/respond")
+@app.post("/learning/respond", dependencies=OWNER_ONLY)
 async def learning_respond(resp: ActivationResponse) -> dict[str, Any]:
     return handle_activation_response(resp.accepted)
 
 
 # ---------------------------------------------------------------------------
-# Manual override — fully wired (just records intent, /optimize honours it later)
+# Manual override — takes effect immediately by running a cycle
 # ---------------------------------------------------------------------------
 
 
 class Override(BaseModel):
-    kind: Literal["holiday", "guest_mode", "boost_dhw", "manual_off", "boost_heating"]
-    duration_hours: float = 0
-    payload: dict[str, Any] = {}
+    # Hot water is absent on purpose: HESM has no way to control it yet.
+    kind: Literal["holiday", "guest_mode", "manual_off", "boost_heating"]
+    duration_hours: float = Field(default=0, ge=0, le=24 * 60)
 
 
-@app.post("/override")
+@app.post("/override", dependencies=OWNER_ONLY)
 async def override(o: Override) -> dict[str, Any]:
-    from datetime import datetime
-
     policy = get_policy()
-    policy.overrides[o.kind] = {
-        "duration_hours": o.duration_hours,
-        "payload": o.payload,
-        "set_at": datetime.now().isoformat(),
+    if o.kind != "manual_off" and (is_using_mock_resideo() or not policy.heating_control_enabled):
+        raise HTTPException(
+            status_code=409,
+            detail="HESM stuurt de thermostaat nog niet aan, dus dit zou niets doen.",
+        )
+    # One override at a time: the newest instruction wins.
+    policy.overrides = {
+        o.kind: {"duration_hours": o.duration_hours, "set_at": datetime.now(UTC).isoformat()}
     }
     save_policy(policy)
     log.info("override applied: %s for %sh", o.kind, o.duration_hours)
-    return {"status": "ok"}
+    return {"status": "ok", "control": await _run_cycle_now()}
+
+
+@app.delete("/override", dependencies=OWNER_ONLY)
+async def override_clear() -> dict[str, Any]:
+    policy = get_policy()
+    policy.overrides = {}
+    save_policy(policy)
+    log.info("overrides cleared")
+    return {"status": "ok", "control": await _run_cycle_now()}

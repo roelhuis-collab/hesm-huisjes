@@ -33,7 +33,7 @@ export default function Learning() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    return onSnapshot(doc(db, 'activation', 'status'), (snap) => {
+    return onSnapshot(doc(db, 'activation', 'status_v2'), (snap) => {
       setStatus((snap.data() as ActivationStatus | undefined) ?? {});
       setLoading(false);
     });

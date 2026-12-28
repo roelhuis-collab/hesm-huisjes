@@ -156,11 +156,31 @@ gcloud run services update hesm-optimizer --region=europe-west4 --project=hesm-h
 
 ### Firestore security rules
 
+Only the account with the `owner` claim can read; clients never write.
+
 Stored in `/firestore.rules`. Deploy via Firebase CLI:
 
 ```bash
 firebase deploy --only firestore:rules --project hesm-huisjes
 ```
+
+---
+
+## Owner login + first deploy of the heating planner
+
+The order matters: the new server rejects the old anonymous sessions.
+
+1. Firebase console → Authentication → Sign-in method → enable
+   **Email/Password**, and disable **Anonymous**.
+2. `cd apps/optimizer && uv run scripts/create_owner.py` (asks for e-mail and
+   password; needs `gcloud auth application-default login`).
+3. Deploy the optimizer (below).
+4. Merge to `main`, so Netlify publishes the dashboard with the login screen.
+5. `firebase deploy --only firestore:rules --project hesm-huisjes`
+
+The collections `state_snapshots`, `decisions` and `disposition_decisions`
+contain mock data from before this change. Nothing reads them anymore; the
+service writes to the `_v2` collections.
 
 ---
 
@@ -178,8 +198,9 @@ This:
 2. Pushes to Artifact Registry with `${BUILD_ID}` and `latest` tags.
 3. Deploys to Cloud Run with the runtime SA, secrets, and env vars.
 
-A successful deploy logs the new revision URL. Curl `/health` to
-confirm wiring:
+A successful deploy logs the new revision URL. Curl `/health` to confirm
+it is alive. Which sources deliver data is shown in the app under
+Instellingen → Verbindingen, and stored in Firestore `live/current`:
 
 ```bash
 URL=$(gcloud run services describe hesm-optimizer --region=europe-west4 \
@@ -387,15 +408,26 @@ done
 RESIDEO_CLIENT_ID=resideo-client-id:latest,RESIDEO_CLIENT_SECRET=resideo-client-secret:latest,RESIDEO_REFRESH_TOKEN=resideo-refresh-token:latest
 ```
 
-The connector falls back to `MockResideoClient` whenever any of the
-three vars is unset, so the cycle keeps running on staging without it.
+Without these vars the source is reported as "niet gekoppeld". The cycle
+never uses mock data.
 
-**Caveat — refresh-token rotation:** Honeywell rotates refresh tokens on
-every access-token refresh. The current connector keeps the rotated
-token in-process but does **not** write it back to Secret Manager.
-That's fine for hours of uptime; for a long-lived Cloud Run instance
-the next refresh after a cold start uses the original (stable) token.
-If you ever see `ResideoAuthError` in logs, just re-run the bootstrap.
+**Step 5 — allow token rotation.** Honeywell issues a new refresh token on
+every refresh. The service stores it as a new secret version and destroys the
+spent one, which needs one extra role on this secret only:
+
+```bash
+gcloud secrets add-iam-policy-binding resideo-refresh-token \
+  --member="serviceAccount:hesm-optimizer@hesm-huisjes.iam.gserviceaccount.com" \
+  --role="roles/secretmanager.secretVersionManager" --project=hesm-huisjes
+```
+
+Without it the logs show `token store: could not persist`, and the
+integration stops at the next cold start. Re-run the bootstrap in that case.
+
+**Step 6 — first day in advice mode.** Leave control off and check in the app
+that indoor temperature and setpoint match the thermostat. Then switch on
+"HESM stuurt de thermostaat" and confirm on the device that the setpoint
+changes, shows an end time, and that the heat pump responds to it.
 
 ### Zonneplan tokens (PR9-new)
 
@@ -440,8 +472,9 @@ done
 ZONNEPLAN_ACCESS_TOKEN=zonneplan-access-token:latest,ZONNEPLAN_REFRESH_TOKEN=zonneplan-refresh-token:latest,ZONNEPLAN_DEVICE_UUID=zonneplan-device-uuid:latest
 ```
 
-Falls back to `MockZonneplanClient` when any of the three is unset;
-the cycle keeps running on staging without it.
+Zonneplan rotates its refresh token too, so grant
+`roles/secretmanager.secretVersionManager` on `zonneplan-refresh-token` as in
+Resideo step 5. Without these vars the source is reported as "niet gekoppeld".
 
 **Endpoint caveat:** the Zonneplan API is not officially public. The
 paths mirror what the community Home-Assistant integration uses

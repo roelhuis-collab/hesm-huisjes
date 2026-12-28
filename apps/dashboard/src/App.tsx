@@ -6,10 +6,11 @@
  * - ``/advanced``                : detail dashboard (lazy-loaded — Recharts is heavy)
  * - ``/dispositie``              : kwartier-besparingsadvies
  * - ``/settings``                : settings landing
+ * - ``/settings/heating``        : comfort temperature + control switch
  * - ``/settings/limits``         : Layer-1 hard limits
  * - ``/settings/strategy``       : Layer-2 strategy + weights
  * - ``/settings/learning``       : Layer-3 activation
- * - ``/settings/connectors``     : /health wiring map
+ * - ``/settings/connectors``     : status per data source
  *
  * Everything except ``/signin`` requires an authenticated user; the
  * ``RequireAuth`` wrapper handles the redirect.
@@ -30,6 +31,7 @@ import { useAuth } from './contexts/AuthContext';
 import SignIn from './pages/SignIn';
 import Simple from './pages/Simple';
 import Connectors from './pages/settings/Connectors';
+import Heating from './pages/settings/Heating';
 import Learning from './pages/settings/Learning';
 import Limits from './pages/settings/Limits';
 import SettingsIndex from './pages/settings';
@@ -67,6 +69,7 @@ export default function App() {
           <Route path="/advanced" element={<RequireAuth><Advanced /></RequireAuth>} />
           <Route path="/dispositie" element={<RequireAuth><Dispositie /></RequireAuth>} />
           <Route path="/settings" element={<RequireAuth><SettingsIndex /></RequireAuth>} />
+          <Route path="/settings/heating" element={<RequireAuth><Heating /></RequireAuth>} />
           <Route path="/settings/limits" element={<RequireAuth><Limits /></RequireAuth>} />
           <Route path="/settings/strategy" element={<RequireAuth><StrategyPage /></RequireAuth>} />
           <Route path="/settings/learning" element={<RequireAuth><Learning /></RequireAuth>} />

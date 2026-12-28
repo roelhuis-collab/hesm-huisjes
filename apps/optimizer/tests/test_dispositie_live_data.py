@@ -21,8 +21,8 @@ from src.optimizer.dispositie_providers import (
     build_surplus_snapshot,
     live_surplus_kwh,
 )
-from src.optimizer.v0 import StateInput
 from src.state.firestore import DISPOSITION_DECISIONS_COLLECTION, _db
+from src.state.models import SystemState
 
 from tests.fake_firestore import FakeFirestore
 
@@ -163,24 +163,8 @@ class _FakeSpotProvider:
         return self._return
 
 
-def _make_state_input(
-    *,
-    now: datetime,
-    pv_power: float = 4500.0,
-    house_load: float = 500.0,
-) -> StateInput:
-    return StateInput(
-        timestamp=now,
-        pv_power=pv_power,
-        house_load=house_load,
-        hp_power=0.0,
-        dompelaar_on=False,
-        boiler_temp=55.0,
-        indoor_temp=21.0,
-        outdoor_temp=18.0,
-        grid_import=None,
-        price_eur_kwh=None,
-    )
+def _make_state_input(*, now: datetime, pv_power: float = 4500.0, house_load: float = 500.0) -> SystemState:
+    return SystemState(timestamp=now, pv_power=pv_power, house_load=house_load)
 
 
 def _hw_reading(*, age_seconds: float, active_power_w: float, now: datetime, export_kwh: float) -> P1MeterReading:

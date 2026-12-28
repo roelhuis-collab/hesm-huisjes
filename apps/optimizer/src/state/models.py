@@ -54,19 +54,20 @@ class SystemState(BaseModel):
 
     Field units are SI throughout: power in W, temperature in °C.
     The ``timestamp`` is the moment the snapshot was *captured*, not written.
+    ``None`` means "not measured"; nothing is ever filled in with a guess.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime
-    pv_power: float = Field(description="Instantaneous PV inverter output, W")
-    house_load: float = Field(description="Net house electrical load, W (positive = consuming)")
-    hp_power: float = Field(description="Heat pump electrical input, W")
-    dompelaar_on: bool
-    boiler_temp: float = Field(description="Top-of-tank DHW boiler temperature, °C")
-    buffer_temp: float = Field(description="Heating buffer tank temperature, °C")
-    indoor_temp: float = Field(description="Indoor reference temperature (living room), °C")
-    outdoor_temp: float = Field(description="Outdoor temperature, °C")
+    pv_power: float | None = Field(default=None, description="Instantaneous PV inverter output, W")
+    house_load: float | None = Field(default=None, description="Net house electrical load, W (positive = consuming)")
+    hp_power: float | None = Field(default=None, description="Heat pump electrical input, W")
+    dompelaar_on: bool | None = None
+    boiler_temp: float | None = Field(default=None, description="Top-of-tank DHW boiler temperature, °C")
+    buffer_temp: float | None = Field(default=None, description="Heating buffer tank temperature, °C")
+    indoor_temp: float | None = Field(default=None, description="Indoor reference temperature (living room), °C")
+    outdoor_temp: float | None = Field(default=None, description="Outdoor temperature, °C")
 
     # Optional / computed-when-available
     cop: float | None = Field(default=None, description="Heat pump COP if reported")
@@ -83,6 +84,18 @@ class SystemState(BaseModel):
 DecisionTag = Literal["BOOST", "PV-DUMP", "COAST", "NORMAL", "NEG-PRICE", "OVERRIDE"]
 
 
+# ``applied`` is the only value that means the thermostat follows HESM.
+ControlStatus = Literal[
+    "applied",
+    "advice_no_thermostat",
+    "advice_disabled",
+    "paused_manual",
+    "off_by_user",
+    "thermostat_not_heating",
+    "write_failed",
+]
+
+
 class Decision(BaseModel):
     """One optimizer cycle's plan, persisted for audit + UI rendering."""
 
@@ -94,14 +107,56 @@ class Decision(BaseModel):
     reason: str = Field(description="One-sentence Dutch rationale shown in the dashboard")
     rationale: str = Field(description="Longer explanation including the numbers used")
 
-    boiler_target_temp: float
-    dompelaar_on: bool
-    heat_pump_allowed: bool
-    indoor_setpoint_offset: float = 0.0
+    setpoint_c: float | None = Field(default=None, description="Thermostat setpoint the plan asks for, °C")
+    status: ControlStatus | None = Field(default=None, description="What happened with that setpoint")
 
     estimated_savings_eur: float | None = None
     strategy_used: str | None = Field(default=None, description="Strategy preset active for this cycle")
     learning_active: bool = False
+
+
+class HeatingSlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start: datetime
+    price_eur_kwh: float
+    outdoor_c: float
+    setpoint_c: float
+    expected_indoor_c: float
+
+
+class SourceStatus(BaseModel):
+    """What the last cycle got from one source."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok", "error", "not_connected"]
+    detail: str | None = None
+
+
+class LiveView(BaseModel):
+    """Single document the dashboard renders. Overwritten every cycle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    captured_at: datetime
+    state: SystemState
+    sources: dict[str, SourceStatus]
+    decision: Decision
+    comfort_setpoint_c: float
+    indoor_assumed: bool = Field(description="Plan started from the comfort temperature, not a reading")
+    slots: list[HeatingSlot] = Field(default_factory=list)
+
+
+class HeatingControl(BaseModel):
+    """What HESM last told the thermostat, so manual changes can be recognised."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    last_setpoint_c: float | None = None
+    hold_until: datetime | None = None
+    changed_at: datetime | None = None
+    paused_until: datetime | None = None
 
 
 # ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ import math
 import os
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -50,6 +51,7 @@ from src.connectors.base import (
     ConnectorMalformed,
     ConnectorUnavailable,
 )
+from src.state.token_store import rotation_saver
 
 # ---------------------------------------------------------------------------
 # Constants — Zonneplan app API.
@@ -300,11 +302,13 @@ class _RealZonneplanClient:
         token_transport: httpx.AsyncBaseTransport | None = None,
         api_transport: httpx.AsyncBaseTransport | None = None,
         access_token_expires_at: float | None = None,
+        on_token_rotated: Callable[[str], None] | None = None,
     ) -> None:
         if not access_token or not refresh_token or not device_uuid:
             raise ZonneplanAuthError(
                 "Zonneplan client requires access + refresh token + device_uuid"
             )
+        self._on_token_rotated = on_token_rotated
         self._refresh_token = refresh_token
         self._device_uuid = device_uuid
         self._api_base_url = api_base_url.rstrip("/")
@@ -342,11 +346,15 @@ class _RealZonneplanClient:
 
     async def _ensure_token(self) -> str:
         if time.time() >= self._access.expires_at:
-            self._access, self._refresh_token = await _refresh_access_token(
+            self._access, new_refresh = await _refresh_access_token(
                 self._refresh_token,
                 self._device_uuid,
                 transport=self._token_transport,
             )
+            if new_refresh != self._refresh_token:
+                self._refresh_token = new_refresh
+                if self._on_token_rotated is not None:
+                    self._on_token_rotated(new_refresh)
         return self._access.value
 
     async def _api_get(self, path: str) -> dict[str, Any]:
@@ -483,13 +491,33 @@ class _RealZonneplanClient:
 # ---------------------------------------------------------------------------
 
 
+_shared: tuple[tuple[str, str, str], _RealZonneplanClient] | None = None
+
+
 def zonneplan_client() -> ZonneplanClient:
-    """Return a real client when creds are set, mock otherwise."""
+    """Return a real client when creds are set, mock otherwise.
+
+    Shared within the process so the rotated refresh token survives. The access
+    token from the env may be months old, so it counts as expired at startup.
+    """
+    global _shared
     access = os.environ.get("ZONNEPLAN_ACCESS_TOKEN", "").strip()
     refresh = os.environ.get("ZONNEPLAN_REFRESH_TOKEN", "").strip()
     uuid = os.environ.get("ZONNEPLAN_DEVICE_UUID", "").strip()
     if access and refresh and uuid:
-        return _RealZonneplanClient(access, refresh, uuid)
+        key = (access, refresh, uuid)
+        if _shared is None or _shared[0] != key:
+            _shared = (
+                key,
+                _RealZonneplanClient(
+                    access,
+                    refresh,
+                    uuid,
+                    access_token_expires_at=0.0,
+                    on_token_rotated=rotation_saver("zonneplan-refresh-token"),
+                ),
+            )
+        return _shared[1]
     return MockZonneplanClient()
 
 

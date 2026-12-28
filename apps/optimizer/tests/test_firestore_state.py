@@ -158,10 +158,8 @@ def test_save_decision_round_trip() -> None:
         action="boiler_charge",
         reason="Goedkoop uur, boiler nog niet vol",
         rationale="Spot price 0.08 EUR/kWh < threshold; boiler at 52°C target 60°C",
-        boiler_target_temp=60.0,
-        dompelaar_on=False,
-        heat_pump_allowed=True,
-        indoor_setpoint_offset=0.0,
+        setpoint_c=21.5,
+        status="applied",
         estimated_savings_eur=0.12,
         strategy_used="max_saving",
         learning_active=False,
@@ -173,7 +171,7 @@ def test_save_decision_round_trip() -> None:
     payload = raw[0].to_dict()
     assert payload is not None
     assert payload["tag"] == "BOOST"
-    assert payload["boiler_target_temp"] == 60.0
+    assert payload["setpoint_c"] == 21.5
 
 
 # --- FCM tokens -------------------------------------------------------------

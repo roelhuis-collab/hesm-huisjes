@@ -10,6 +10,7 @@ This is the ONLY way Layer 3 ever gets activated — never automatically.
 
 import logging
 from datetime import datetime
+from typing import Any
 
 from src.notifications.push import send_push
 from src.optimizer.learning import (
@@ -26,7 +27,7 @@ from src.state.firestore import (
 log = logging.getLogger(__name__)
 
 
-def run_daily_check() -> dict:
+def run_daily_check() -> dict[str, Any]:
     """
     Cloud Scheduler entrypoint.
 
@@ -108,7 +109,7 @@ def send_activation_push(days_collected: int, samples: int) -> None:
     log.info("learning_check: activation push sent")
 
 
-def handle_activation_response(accepted: bool) -> dict:
+def handle_activation_response(accepted: bool) -> dict[str, Any]:
     """
     Called by the dashboard when the user responds to the activation prompt.
 

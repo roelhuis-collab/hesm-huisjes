@@ -1,42 +1,45 @@
 """
 The 15-minute optimizer cycle, end-to-end.
 
-This module is the only place that orchestrates state-gathering,
-planning, applying, and persisting. ``main.py`` calls ``run_cycle()``
-from the ``/optimize`` endpoint and that's it.
+This module is the only place that orchestrates state-gathering, planning,
+applying and persisting. ``main.py`` calls ``run_cycle()``.
 
 Flow
 ----
-  read policy + activation
-  └─► gather state from every connector in parallel
-       └─► fetch today's day-ahead prices + 48h weather
-            └─► compute plan via optimizer.v0.plan_next_quarter
-                 └─► apply plan to devices (clamped to Layer 1)
-                      └─► persist SystemState + Decision in Firestore
+  read policy
+  └─► read every *connected* source in parallel (no mocks, ever)
+       └─► plan the thermostat for the next day (``optimizer.heating``)
+            └─► apply the setpoint, if control is on and it is safe
+                 └─► persist live view, decision and measurements
 
-Resilience
-----------
-Each connector is awaited inside ``asyncio.gather(..., return_exceptions=True)``;
-a single connector failure logs + falls back to None values for that
-device, the cycle still produces a Plan (possibly with reduced
-intelligence). The whole cycle is wrapped in a try so a runaway
-exception never knocks Cloud Scheduler out of its retry loop.
+Rules that protect the house
+----------------------------
+* A source without credentials is skipped and reported as ``not_connected``.
+  Missing values stay ``None``.
+* The thermostat is only written when Roel enabled control, a real reading
+  exists, and the thermostat itself is in Heat mode.
+* Every setpoint is clamped to the living-room band and carries an expiry, so
+  the thermostat falls back to its own schedule if HESM stops.
+* A manual change on the thermostat pauses HESM for a few hours.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from datetime import datetime, timedelta
+import os
+from asyncio import gather
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from src.connectors.entsoe import entsoe_client
-from src.connectors.growatt import growatt_client
+from src.connectors.base import ConnectorError
+from src.connectors.energyzero import EnergyZeroClient
+from src.connectors.growatt import growatt_client, is_using_mock_growatt
 from src.connectors.homewizard import HomeWizardP1Client, P1MeterReading
 from src.connectors.openmeteo import HourlyForecast, OpenMeteoClient
-from src.connectors.resideo import resideo_client
-from src.connectors.shelly import shelly_client
-from src.connectors.weheat import weheat_client
+from src.connectors.resideo import ResideoStatus, is_using_mock_resideo, resideo_client
+from src.connectors.weheat import is_using_mock_weheat, weheat_client
 from src.connectors.zonneplan import ZonneplanStatus, is_using_mock_zonneplan, zonneplan_client
 from src.optimizer.dispositie import (
     SITE_CONFIG_DEFAULT,
@@ -54,364 +57,357 @@ from src.optimizer.dispositie_providers import (
     build_loads_for_interval,
     build_surplus_snapshot,
 )
-from src.optimizer.policy import Policy, SystemLimits
-from src.optimizer.v0 import Plan, StateInput, _LimitsView, plan_next_quarter
+from src.optimizer.heating import (
+    HeatingPlan,
+    OutdoorPoint,
+    PricePoint,
+    all_in_price,
+    comfort_only_plan,
+    plan_heating,
+)
+from src.optimizer.policy import Policy, Strategy, StrategyWeights
 from src.state.firestore import (
     get_cum_ytd_teruglevering,
+    get_heating_control,
     get_policy,
     save_decision,
     save_disposition_decision,
+    save_heating_control,
+    save_live_view,
     save_state_snapshot,
 )
-from src.state.models import Decision, SystemState
+from src.state.models import (
+    ControlStatus,
+    Decision,
+    DecisionTag,
+    HeatingControl,
+    HeatingSlot,
+    LiveView,
+    SourceStatus,
+    SystemState,
+)
 
 log = logging.getLogger(__name__)
 
+_LOCAL_TZ = ZoneInfo("Europe/Amsterdam")
+
+SETPOINT_EPSILON_C = 0.15               # smaller differences are not worth an API call
+MANUAL_CHANGE_C = 0.3                   # reading differs this much from our command = someone turned it
+MANUAL_PAUSE = timedelta(hours=4)
+HOLD_DURATION = timedelta(minutes=75)   # survives a few missed cycles, then the schedule returns
+HOLD_RENEW_BEFORE = timedelta(minutes=35)
+MIN_TIME_BETWEEN_CHANGES = timedelta(minutes=30)
+WRITE_SETTLE_TIME = timedelta(minutes=5)
+TOMORROW_PUBLISHED_FROM_HOUR = 13
+
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Phase 1 — read every connected source in parallel
 # ---------------------------------------------------------------------------
 
 
-def _limits_view(limits: SystemLimits) -> _LimitsView:
-    return _LimitsView(
-        floor_max_flow_c=limits.floor_max_flow_c,
-        boiler_legionella_floor_c=limits.boiler_legionella_floor_c,
-        boiler_max_c=limits.boiler_max_c,
-        dompelaar_max_price_eur_kwh=limits.dompelaar_max_price_eur_kwh,
-        dompelaar_only_with_pv_above_w=limits.dompelaar_only_with_pv_above_w,
-    )
-
-
-async def _safe_call(coro: Any, *, name: str) -> Any:
-    """Await a coroutine; return None and log on any exception."""
+async def _read_client(factory: Callable[[], Any]) -> Any:
+    client = factory()
     try:
-        return await coro
-    except Exception as exc:
-        log.warning("cycle: connector %s failed: %s", name, exc)
-        return None
+        return await client.get_status()
+    finally:
+        await client.aclose()
 
 
-# ---------------------------------------------------------------------------
-# Phase 1 — gather everything in parallel
-# ---------------------------------------------------------------------------
-
-
-async def _gather_all() -> dict[str, Any]:
-    """Run every connector concurrently. Each result is keyed by name.
-
-    Failures bubble up as ``None`` per-key; the caller copes with missing
-    data rather than crashing the cycle.
-    """
-    weheat = weheat_client()
-    resideo = resideo_client()
-    shelly = shelly_client()
-    growatt = growatt_client()
-    zonneplan = zonneplan_client()
-
-    today = datetime.now().date()
-
-    async with entsoe_client() as ent:
-        # HomeWizard is the one connector without a built-in mock —
-        # without HOMEWIZARD_BASE_URL set, just skip it (mock-mode for HW
-        # is the LAN-tunnel approach, not a synthetic generator).
-        import os
-
-        hw_url = os.environ.get("HOMEWIZARD_BASE_URL", "").strip()
-        weather_client = OpenMeteoClient.from_env()
-
-        async with weather_client as wc:
-            hw_task = (
-                _gather_homewizard(hw_url) if hw_url else _async_none()
-            )
-
-            (
-                weheat_status,
-                resideo_status,
-                shelly_status,
-                growatt_status,
-                zonneplan_status,
-                hw_reading,
-                price_curve,
-                weather_curve,
-            ) = await asyncio.gather(
-                _safe_call(weheat.get_status(), name="weheat"),
-                _safe_call(resideo.get_status(), name="resideo"),
-                _safe_call(shelly.get_status(), name="shelly"),
-                _safe_call(growatt.get_status(), name="growatt"),
-                _safe_call(zonneplan.get_status(), name="zonneplan"),
-                _safe_call(hw_task, name="homewizard"),
-                _safe_call(ent.get_day_ahead_prices(today), name="entsoe"),
-                _safe_call(wc.get_forecast(48), name="openmeteo"),
-            )
-
-    # close per-connector resources
-    await asyncio.gather(
-        _safe_call(weheat.aclose(), name="weheat-close"),
-        _safe_call(resideo.aclose(), name="resideo-close"),
-        _safe_call(shelly.aclose(), name="shelly-close"),
-        _safe_call(growatt.aclose(), name="growatt-close"),
-        _safe_call(zonneplan.aclose(), name="zonneplan-close"),
-    )
-
-    return {
-        "weheat": weheat_status,
-        "resideo": resideo_status,
-        "shelly": shelly_status,
-        "growatt": growatt_status,
-        "zonneplan": zonneplan_status,
-        "homewizard": hw_reading,
-        "prices": price_curve,
-        "weather": weather_curve,
-    }
-
-
-async def _async_none() -> None:
-    return None
-
-
-async def _gather_homewizard(base_url: str) -> P1MeterReading | None:
-    """Fetch one P1 reading; HomeWizard has no built-in mock."""
+async def _read_homewizard() -> P1MeterReading:
     async with HomeWizardP1Client.from_env() as hw:
         return await hw.get_measurement()
 
 
+async def _read_weather() -> list[HourlyForecast]:
+    async with OpenMeteoClient.from_env() as client:
+        return await client.get_forecast(48)
+
+
+async def _read_prices(now: datetime) -> list[PricePoint]:
+    """Quarter prices for today, plus tomorrow once the auction can be published."""
+    local = now.astimezone(_LOCAL_TZ)
+    async with EnergyZeroClient.from_env() as client:
+        quarters = list(await client.get_quarter_prices(local.date()))
+        if local.hour >= TOMORROW_PUBLISHED_FROM_HOUR:
+            try:
+                quarters += await client.get_quarter_prices(local.date() + timedelta(days=1))
+            except ConnectorError as exc:
+                log.warning("cycle: prices for tomorrow unavailable: %s", exc)
+    return [
+        PricePoint(
+            start=q.start_utc,
+            eur_kwh=all_in_price(
+                q.spot_eur_kwh,
+                TARIFF.inkoopvergoeding_eur_per_kwh,
+                TARIFF.energy_tax_eur_per_kwh,
+            ),
+        )
+        for q in quarters
+    ]
+
+
+async def _gather_all(now: datetime) -> tuple[dict[str, Any], dict[str, SourceStatus]]:
+    """Return ``(readings, source status)``. A missing reading is ``None``."""
+    readers: dict[str, Callable[[], Awaitable[Any]] | None] = {
+        "energyzero": lambda: _read_prices(now),
+        "openmeteo": _read_weather,
+        "resideo": None if is_using_mock_resideo() else lambda: _read_client(resideo_client),
+        "zonneplan": None if is_using_mock_zonneplan() else lambda: _read_client(zonneplan_client),
+        "weheat": None if is_using_mock_weheat() else lambda: _read_client(weheat_client),
+        "growatt": None if is_using_mock_growatt() else lambda: _read_client(growatt_client),
+        "homewizard": _read_homewizard if os.environ.get("HOMEWIZARD_BASE_URL", "").strip() else None,
+        "shelly": None,  # no real client yet: the immersion heater is not installed
+    }
+
+    async def read(name: str) -> tuple[str, Any, SourceStatus]:
+        reader = readers[name]
+        if reader is None:
+            return name, None, SourceStatus(status="not_connected")
+        try:
+            return name, await reader(), SourceStatus(status="ok")
+        except Exception as exc:
+            log.warning("cycle: source %s failed: %s", name, exc)
+            return name, None, SourceStatus(status="error", detail=type(exc).__name__)
+
+    results = await gather(*(read(name) for name in readers))
+    return {n: value for n, value, _ in results}, {n: status for n, _, status in results}
+
+
 # ---------------------------------------------------------------------------
-# Phase 2 — compose StateInput + run the optimizer
+# Phase 2 — compose state: measured values only
 # ---------------------------------------------------------------------------
 
 
-def _compose_state(gathered: dict[str, Any]) -> tuple[StateInput, SystemState]:
-    """Merge connector outputs into the optimizer input + persistable state.
+def _outdoor_now(weather: list[HourlyForecast] | None, now: datetime) -> float | None:
+    hour = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+    for row in weather or []:
+        if row.timestamp_utc.replace(tzinfo=UTC) == hour:
+            return row.temperature_c
+    return None
 
-    **Source precedence** (from 2026-06-26 pivot):
-    - PV power: Zonneplan if present (single source-of-truth, same
-      hardware Roel bought), else Growatt cloud, else 0.
-    - Grid net power: Zonneplan (cloud, always reachable) → HomeWizard
-      (local, only if tunnel), else None → synthesized estimate.
-    - Current tariff: Zonneplan's actual retail tariff (VAT-inclusive)
-      if present, else ENTSO-E day-ahead + retail-markup formula.
-    """
-    now = datetime.now()
-    weheat = gathered["weheat"]
-    resideo = gathered["resideo"]
-    shelly = gathered["shelly"]
-    growatt = gathered["growatt"]
-    zonneplan = gathered.get("zonneplan")
-    hw: P1MeterReading | None = gathered["homewizard"]
 
-    # PV: Zonneplan wins (same Growatt panels, but exposed via the
-    # supplier we're actually paying); Growatt cloud is the fallback if
-    # Zonneplan lacks PV detail; zero if neither is live.
+def _price_now(prices: list[PricePoint] | None, now: datetime) -> float | None:
+    for p in prices or []:
+        if p.start <= now < p.start + timedelta(minutes=15):
+            return p.eur_kwh
+    return None
+
+
+def _compose_state(gathered: dict[str, Any], now: datetime) -> SystemState:
+    """Merge readings. Zonneplan is preferred for PV, grid and tariff."""
+    weheat = gathered.get("weheat")
+    resideo: ResideoStatus | None = gathered.get("resideo")
+    growatt = gathered.get("growatt")
+    zonneplan: ZonneplanStatus | None = gathered.get("zonneplan")
+    hw: P1MeterReading | None = gathered.get("homewizard")
+
+    pv: float | None = None
     if zonneplan is not None and zonneplan.pv_power_w > 0:
-        pv = float(zonneplan.pv_power_w)
+        pv = zonneplan.pv_power_w
     elif growatt is not None:
-        pv = float(growatt.pv_power_w)
-    else:
-        pv = 0.0
+        pv = growatt.pv_power_w
+    elif zonneplan is not None:
+        pv = zonneplan.pv_power_w
 
-    hp = float(weheat.hp_power_w) if weheat else 0.0
-    dompelaar = bool(shelly.is_on) if shelly else False
-    boiler_temp = float(weheat.boiler_temp_c) if weheat else 50.0
-    buffer_temp = float(weheat.buffer_temp_c) if weheat else 35.0
-    indoor_temp = float(resideo.indoor_temp_c) if resideo else 20.0
-    cop = weheat.cop if weheat else None
+    grid = zonneplan.active_power_w if zonneplan else hw.active_power_w if hw else None
+    hp = weheat.hp_power_w if weheat else None
+    # net = house + hp - pv. Without a heat pump reading, hp is part of "house".
+    house = max(0.0, grid + pv - (hp or 0.0)) if grid is not None and pv is not None else None
 
-    # Outdoor temp from the next-hour weather forecast.
-    weather: list[HourlyForecast] | None = gathered["weather"]
-    outdoor_temp = float(weather[0].temperature_c) if weather else 12.0
-
-    # Grid net: Zonneplan cloud (always reachable) beats HomeWizard
-    # (LAN-only, no tunnel in production). Both give a signed active
-    # power in W with the convention "positive = importing".
-    if zonneplan is not None:
-        grid_import: float | None = float(zonneplan.active_power_w)
-    elif hw is not None and hw.active_power_w is not None:
-        grid_import = float(hw.active_power_w)
-    else:
-        grid_import = None
-
-    if grid_import is not None:
-        # net = house_load + hp + dompelaar - pv  ⇒  house = net + pv - hp - dompelaar
-        dompelaar_w = float(shelly.power_w) if shelly else 0.0
-        house_load = max(0.0, grid_import + pv - hp - dompelaar_w)
-    else:
-        house_load = 600.0  # rough baseline residential load
-
-    # Current tariff: Zonneplan's actual retail if present (they're
-    # the supplier so their number is the truth), else ENTSO-E-derived.
-    if zonneplan is not None:
-        current_price: float | None = float(zonneplan.tariff_all_in_eur_kwh)
-    else:
-        prices = gathered["prices"]
-        current_price = float(prices[0].all_in_eur_kwh) if prices else None
-    # avg_price is computed by the caller via _avg_price() when needed.
-
-    state_input = StateInput(
+    return SystemState(
         timestamp=now,
         pv_power=pv,
-        house_load=house_load,
+        house_load=house,
         hp_power=hp,
-        dompelaar_on=dompelaar,
-        boiler_temp=boiler_temp,
-        indoor_temp=indoor_temp,
-        outdoor_temp=outdoor_temp,
-        grid_import=grid_import,
-        price_eur_kwh=current_price,
+        boiler_temp=weheat.boiler_temp_c if weheat else None,
+        buffer_temp=weheat.buffer_temp_c if weheat else None,
+        cop=weheat.cop if weheat else None,
+        indoor_temp=resideo.indoor_temp_c if resideo else None,
+        indoor_setpoint=resideo.setpoint_c if resideo else None,
+        indoor_humidity=resideo.humidity_pct if resideo else None,
+        outdoor_temp=_outdoor_now(gathered.get("openmeteo"), now),
+        grid_import=grid,
+        price_eur_kwh=(
+            zonneplan.tariff_all_in_eur_kwh if zonneplan else _price_now(gathered.get("energyzero"), now)
+        ),
     )
 
-    indoor_setpoint = (
-        float(resideo.setpoint_c) if resideo and resideo.setpoint_c is not None else None
-    )
-    indoor_humidity = (
-        float(resideo.humidity_pct)
-        if resideo and getattr(resideo, "humidity_pct", None) is not None
-        else None
-    )
 
-    persistable = SystemState(
-        timestamp=now,
-        pv_power=pv,
-        house_load=house_load,
-        hp_power=hp,
-        dompelaar_on=dompelaar,
-        boiler_temp=boiler_temp,
-        buffer_temp=buffer_temp,
-        indoor_temp=indoor_temp,
-        outdoor_temp=outdoor_temp,
-        cop=cop,
-        indoor_setpoint=indoor_setpoint,
-        indoor_humidity=indoor_humidity,
-        grid_import=grid_import,
-        price_eur_kwh=current_price,
+def _has_device_measurement(state: SystemState) -> bool:
+    return any(
+        v is not None for v in (state.pv_power, state.grid_import, state.hp_power, state.indoor_temp)
     )
-    return state_input, persistable
-
-
-def _avg_price(prices: Any) -> float | None:
-    if not prices:
-        return None
-    return float(sum(p.all_in_eur_kwh for p in prices) / len(prices))
 
 
 # ---------------------------------------------------------------------------
-# Phase 3 — apply plan (soft, since real device clients are sealed)
+# Phase 3 — plan
 # ---------------------------------------------------------------------------
 
 
-SETPOINT_EPSILON_C = 0.15  # skip Resideo writes smaller than this — API noise
+def _plan(
+    policy: Policy, overrides: dict[str, Any], gathered: dict[str, Any], state: SystemState
+) -> HeatingPlan:
+    band = policy.limits.living_room
+    base = band.clamp(policy.comfort_setpoint_c)
+    if "holiday" in overrides:
+        return HeatingPlan(tag="COAST", setpoint_c=band.min_c, comfort_setpoint_c=base)
+    if "boost_heating" in overrides:
+        return HeatingPlan(tag="BOOST", setpoint_c=band.clamp(base + 1.0), comfort_setpoint_c=base)
+
+    prices: list[PricePoint] | None = gathered.get("energyzero")
+    weather: list[HourlyForecast] | None = gathered.get("openmeteo")
+    if not prices or not weather:
+        return comfort_only_plan(base, band)
+
+    weights = policy.weights
+    if "guest_mode" in overrides:
+        weights = StrategyWeights.from_preset(Strategy.COMFORT_FIRST)
+    return plan_heating(
+        now=state.timestamp,
+        indoor_c=state.indoor_temp if state.indoor_temp is not None else base,
+        comfort_setpoint_c=base,
+        band=band,
+        weights=weights,
+        prices=prices,
+        outdoor=[OutdoorPoint(w.timestamp_utc.replace(tzinfo=UTC), w.temperature_c) for w in weather],
+    )
 
 
-async def _apply_plan(plan: Plan, policy: Policy, gathered: dict[str, Any]) -> None:
-    """Send the plan to the relevant device clients.
+def _celsius(value: float) -> str:
+    return f"{value:.1f}".replace(".", ",") + " °C"
 
-    Three levers today:
-      1. **Shelly relay** on the immersion heater — direct on/off (parked
-         until dompelaar-hardware is installed; mock accepts the call).
-      2. **Resideo thermostat setpoint** — current setpoint + Layer-2
-         offset, clamped to the living-room comfort band (Layer 1).
-         This is the first *cloud-only* write path that actually reaches
-         real hardware without waiting on a physical install.
-      3. **WeHeat is read-only** — the public ``third_party`` API has no
-         write endpoints. ``boiler_target_temp`` is persisted on the
-         Decision for context but never pushed to the heat pump.
 
-    Failures are swallowed via ``_safe_call`` so a missing credential or
-    a device-cloud outage never crashes the optimizer cycle. The
-    scheduler retries every 15 minutes regardless.
-    """
-    shelly = shelly_client()
-    try:
-        await _safe_call(
-            shelly.set_relay(plan.dompelaar_on),
-            name="shelly-relay",
+def _euro(value: float) -> str:
+    return "€" + f"{value:.2f}".replace(".", ",")
+
+
+def _reason(plan: HeatingPlan, overrides: dict[str, Any]) -> str:
+    """One Dutch sentence about the plan. Never claims that it was carried out."""
+    target = _celsius(plan.setpoint_c)
+    if "manual_off" in overrides:
+        return "HESM staat uit; de thermostaat volgt zijn eigen schema."
+    if "holiday" in overrides:
+        return f"Vakantie: thermostaat naar {target}."
+    if "boost_heating" in overrides:
+        return f"Comfort-boost: thermostaat naar {target}."
+    if not plan.slots:
+        return f"Geen bruikbare prijzen of weerdata: gewoon {target} aanhouden."
+    price = _euro(plan.slots[0].price_eur_kwh)
+    if plan.tag == "BOOST":
+        peak = max(plan.slots, key=lambda s: s.price_eur_kwh)
+        at = peak.start.astimezone(_LOCAL_TZ).strftime("%H:%M")
+        return (
+            f"Voorverwarmen naar {target}: stroom kost nu {price}, "
+            f"rond {at} {_euro(peak.price_eur_kwh)} per kWh."
         )
-    finally:
-        await _safe_call(shelly.aclose(), name="shelly-close")
-
-    resideo_target = await _apply_resideo_setpoint(
-        offset=plan.indoor_setpoint_offset,
-        policy=policy,
-        current=gathered.get("resideo"),
-    )
-
-    log.info(
-        "apply: boiler-target=%.0f°C (informational) dompelaar=%s hp=%s "
-        "setpoint→%s offset=%+.1f°C — %s",
-        plan.boiler_target_temp,
-        plan.dompelaar_on,
-        plan.heat_pump_allowed,
-        f"{resideo_target:.1f}°C" if resideo_target is not None else "skip",
-        plan.indoor_setpoint_offset,
-        plan.action,
-    )
+    if plan.tag == "COAST":
+        low = min(plan.slots, key=lambda s: s.price_eur_kwh)
+        at = low.start.astimezone(_LOCAL_TZ).strftime("%H:%M")
+        return (
+            f"Terugzakken naar {target}: stroom kost nu {price}, "
+            f"rond {at} {_euro(low.price_eur_kwh)} per kWh."
+        )
+    return f"Normale temperatuur aanhouden: {target}. Verschuiven levert nu niets op."
 
 
-async def _apply_resideo_setpoint(
+# ---------------------------------------------------------------------------
+# Phase 4 — apply to the thermostat
+# ---------------------------------------------------------------------------
+
+
+async def _apply_heating(
+    target_c: float,
     *,
-    offset: float,
     policy: Policy,
-    current: Any,
-) -> float | None:
-    """Push a new setpoint to the Resideo thermostat, clamped to Layer-1.
+    overrides: dict[str, Any],
+    reading: ResideoStatus | None,
+    now: datetime,
+) -> ControlStatus:
+    """Send the setpoint if every safety condition holds. Returns what happened."""
+    if reading is None:
+        return "advice_no_thermostat"
 
-    Returns the target temperature we actually sent, or ``None`` if we
-    skipped the write (no offset / no current reading / delta too
-    small). Clamping uses ``policy.limits.living_room`` — the
-    thermostat lives in the woonkamer so that band drives the ceiling.
-    """
-    if current is None:
-        return None
-    setpoint_c = getattr(current, "setpoint_c", None)
-    if setpoint_c is None:
-        return None
-
-    raw_target = float(setpoint_c) + float(offset)
-    clamped = policy.limits.living_room.clamp(raw_target)
-
-    # Skip small nudges — the Honeywell UI shows 0.5° increments so
-    # anything below ~0.15° round-trips as noise and burns API calls.
-    if abs(clamped - float(setpoint_c)) < SETPOINT_EPSILON_C:
-        return None
-
-    resideo = resideo_client()
-    try:
-        await _safe_call(
-            resideo.set_setpoint(clamped),
-            name="resideo-setpoint",
-        )
-    finally:
-        await _safe_call(resideo.aclose(), name="resideo-close")
-    return clamped
-
-
-# ---------------------------------------------------------------------------
-# Phase 4 — persist
-# ---------------------------------------------------------------------------
-
-
-def _persist(state: SystemState, plan: Plan, policy: Policy) -> None:
-    save_state_snapshot(state)
-    save_decision(
-        Decision(
-            timestamp=state.timestamp,
-            tag=plan.tag,
-            action=plan.action,
-            reason=plan.reason,
-            rationale=plan.rationale,
-            boiler_target_temp=plan.boiler_target_temp,
-            dompelaar_on=plan.dompelaar_on,
-            heat_pump_allowed=plan.heat_pump_allowed,
-            indoor_setpoint_offset=plan.indoor_setpoint_offset,
-            estimated_savings_eur=plan.estimated_savings_eur,
-            strategy_used=policy.strategy.value,
-            learning_active=policy.learning_enabled,
-        )
+    control = get_heating_control()
+    hold_active = control.hold_until is not None and now < control.hold_until
+    # Honeywell can briefly return the old setpoint after a write.
+    just_written = (
+        control.hold_until is not None and now - (control.hold_until - HOLD_DURATION) < WRITE_SETTLE_TIME
     )
 
+    if not policy.heating_control_enabled or "manual_off" in overrides:
+        if hold_active and not await _release():
+            return "write_failed"
+        if control != HeatingControl():
+            save_heating_control(HeatingControl())
+        return "off_by_user" if "manual_off" in overrides else "advice_disabled"
+
+    if reading.mode.lower() != "heat":
+        return "thermostat_not_heating"
+
+    if control.paused_until is not None and now < control.paused_until:
+        return "paused_manual"
+    if (
+        hold_active
+        and not just_written
+        and control.last_setpoint_c is not None
+        and abs(reading.setpoint_c - control.last_setpoint_c) > MANUAL_CHANGE_C
+    ):
+        save_heating_control(HeatingControl(paused_until=now + MANUAL_PAUSE))
+        log.info("apply: thermostat changed by hand, pausing until %s", now + MANUAL_PAUSE)
+        return "paused_manual"
+
+    target = policy.limits.living_room.clamp(target_c)
+    recently_changed = (
+        control.changed_at is not None and now - control.changed_at < MIN_TIME_BETWEEN_CHANGES
+    )
+    if hold_active and recently_changed and not overrides and control.last_setpoint_c is not None:
+        target = policy.limits.living_room.clamp(control.last_setpoint_c)
+
+    differs = abs(target - reading.setpoint_c) >= SETPOINT_EPSILON_C
+    expiring = control.hold_until is None or control.hold_until - now < HOLD_RENEW_BEFORE
+    if not differs and not expiring:
+        return "applied"
+
+    hold_until = now + HOLD_DURATION
+    client = resideo_client()
+    try:
+        await client.set_setpoint(target, hold_until)
+    except Exception as exc:
+        # The command may still have landed. Forget what we sent, so the next
+        # reading is not mistaken for a manual change.
+        save_heating_control(HeatingControl())
+        log.error("apply: thermostat write failed: %s", exc)
+        return "write_failed"
+    finally:
+        await client.aclose()
+
+    save_heating_control(
+        HeatingControl(
+            last_setpoint_c=target,
+            hold_until=hold_until,
+            changed_at=now if differs else control.changed_at,
+        )
+    )
+    log.info("apply: thermostat set to %.1f°C until %s", target, hold_until)
+    return "applied"
+
+
+async def _release() -> bool:
+    """Give the thermostat back to its own schedule."""
+    client = resideo_client()
+    try:
+        await client.resume_schedule()
+        return True
+    except Exception as exc:
+        log.error("apply: could not release the thermostat: %s", exc)
+        return False
+    finally:
+        await client.aclose()
+
 
 # ---------------------------------------------------------------------------
-# Top-level entrypoint
+# Dispositie: advice on PV surplus (unchanged engine, measured input only)
 # ---------------------------------------------------------------------------
 
 
@@ -457,7 +453,7 @@ def _empty_safe_mode_decision(
 
 
 async def _run_dispositie(
-    state_input: StateInput,
+    state: SystemState,
     gathered: dict[str, Any],
 ) -> DispositionDecision | None:
     """Bereken één dispositie-beslissing en persist hem.
@@ -468,15 +464,20 @@ async def _run_dispositie(
          schatting maar markeert safe_mode zodat een actuatie-laag niet schakelt.
     """
     hw: P1MeterReading | None = gathered.get("homewizard")
+    if state.pv_power is None and hw is None and gathered.get("zonneplan") is None:
+        return None  # no meter and no inverter: there is nothing to advise on
+
+    pv_power = state.pv_power or 0.0
+    house_load = state.house_load or 0.0
     export_register_kwh = float(hw.total_export_kwh) if hw and hw.total_export_kwh is not None else 0.0
 
     try:
-        cum_ytd = get_cum_ytd_teruglevering(export_register_kwh, now=state_input.timestamp)
+        cum_ytd = get_cum_ytd_teruglevering(export_register_kwh, now=state.timestamp)
     except Exception as exc:
         log.warning("dispositie: cum YTD lookup failed: %s — falling back to 0", exc)
         cum_ytd = 0.0
 
-    interval_start = _quarter_interval_start(state_input.timestamp)
+    interval_start = _quarter_interval_start(state.timestamp)
 
     # P1 source precedence: HomeWizard (LAN, if tunnel up) → Zonneplan-real
     # (cloud P1 net-power, once bootstrapped) → None (Growatt-fallback + safe_mode).
@@ -496,18 +497,18 @@ async def _run_dispositie(
     snapshot = build_surplus_snapshot(
         p1_active_power_w=p1_power_w,
         p1_captured_at=p1_captured_at,
-        pv_power_w=state_input.pv_power,
-        house_load_w=state_input.house_load,
-        now=state_input.timestamp,
+        pv_power_w=pv_power,
+        house_load_w=house_load,
+        now=state.timestamp,
         max_age_seconds=DEFAULT_P1_MAX_AGE_SECONDS,
     )
 
     # Zonnigheid heuristiek: substantiële PV-output ⇒ buffer-overheat capacity vrijgeven.
-    is_sunny = state_input.pv_power >= 0.3 * SITE_CONFIG_DEFAULT.pv_kwp * 1000
-    loads = build_loads_for_interval(SITE_CONFIG_DEFAULT, state_input.timestamp, is_sunny=is_sunny)
+    is_sunny = pv_power >= 0.3 * SITE_CONFIG_DEFAULT.pv_kwp * 1000
+    loads = build_loads_for_interval(SITE_CONFIG_DEFAULT, state.timestamp, is_sunny=is_sunny)
 
     cfg = EngineConfig(
-        regime=regime_for(state_input.timestamp),
+        regime=regime_for(state.timestamp),
         site=SITE_CONFIG_DEFAULT,
         tariff=TARIFF,
     )
@@ -576,38 +577,76 @@ async def _run_dispositie(
     return decision
 
 
-async def run_cycle() -> Plan:
-    """One end-to-end optimizer cycle. Returns the Plan that was applied."""
-    policy = get_policy()
-    gathered = await _gather_all()
-    state_input, persistable = _compose_state(gathered)
+# ---------------------------------------------------------------------------
+# Top-level entrypoint
+# ---------------------------------------------------------------------------
 
-    plan = plan_next_quarter(
-        state_input,
-        limits=_limits_view(policy.limits),
-        current_price=state_input.price_eur_kwh,
-        avg_price_today=_avg_price(gathered["prices"]),
-        pv_surplus=max(0.0, state_input.pv_power - state_input.house_load),
-        overrides=policy.overrides or None,
+
+async def run_cycle(now: datetime | None = None) -> Decision:
+    """One end-to-end cycle. Returns the persisted decision."""
+    now = now or datetime.now(UTC)
+    policy = get_policy()
+    overrides = policy.active_overrides(now)
+    gathered, sources = await _gather_all(now)
+    state = _compose_state(gathered, now)
+    plan = _plan(policy, overrides, gathered, state)
+
+    status = await _apply_heating(
+        plan.setpoint_c,
+        policy=policy,
+        overrides=overrides,
+        reading=gathered.get("resideo"),
+        now=now,
     )
 
-    await _apply_plan(plan, policy, gathered)
-    _persist(persistable, plan, policy)
+    tag: DecisionTag = "OVERRIDE" if overrides else plan.tag
+    decision = Decision(
+        timestamp=now,
+        tag=tag,
+        action=f"setpoint {plan.setpoint_c:.1f}",
+        reason=_reason(plan, overrides),
+        rationale=(
+            f"setpoint={plan.setpoint_c:.1f} comfort={plan.comfort_setpoint_c:.1f} "
+            f"indoor={state.indoor_temp} outdoor={state.outdoor_temp} price={state.price_eur_kwh} "
+            f"horizon={len(plan.slots)}h status={status} overrides={sorted(overrides)}"
+        ),
+        setpoint_c=plan.setpoint_c,
+        status=status,
+        estimated_savings_eur=plan.expected_saving_eur,
+        strategy_used=policy.strategy.value,
+        learning_active=policy.learning_enabled,
+    )
 
-    # Dispositie-engine draait ná de v0-plan en schrijft ZIJN beslissing apart
-    # weg. Geen fysieke actuatie: zolang heat_pump.controllable=False blijft de
-    # WeHeat-aansturing alleen advies — de Shelly-relay is al door _apply_plan
-    # gezet op basis van v0.
+    if _has_device_measurement(state):
+        save_state_snapshot(state)
+    save_decision(decision)
+    save_live_view(
+        LiveView(
+            captured_at=now,
+            state=state,
+            sources=sources,
+            decision=decision,
+            comfort_setpoint_c=plan.comfort_setpoint_c,
+            indoor_assumed=state.indoor_temp is None,
+            slots=[
+                HeatingSlot(
+                    start=s.start,
+                    price_eur_kwh=round(s.price_eur_kwh, 4),
+                    outdoor_c=s.outdoor_c,
+                    setpoint_c=s.setpoint_c,
+                    expected_indoor_c=round(s.expected_indoor_c, 2),
+                )
+                for s in plan.slots
+            ],
+        )
+    )
+
     try:
-        await _run_dispositie(state_input, gathered)
+        await _run_dispositie(state, gathered)
     except Exception as exc:
         log.warning("dispositie: cycle stage failed (non-fatal): %s", exc)
 
-    return plan
+    return decision
 
 
-__all__ = ["_compose_state", "_gather_all", "_run_dispositie", "run_cycle"]
-
-
-# Suppress "imported but unused" for things we deliberately re-export
-_ = (timedelta,)
+__all__ = ["run_cycle"]

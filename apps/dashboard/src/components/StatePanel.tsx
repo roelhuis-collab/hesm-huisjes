@@ -1,121 +1,59 @@
 /**
- * StatePanel — current snapshot values, mono numerics, single accent color.
+ * StatePanel — measured values only. Anything without a source reads
+ * "geen meting" instead of a number.
  */
 
-import { useLiveState } from '../hooks/useLiveState';
+import { type SystemState, useLiveState } from '../hooks/useLiveState';
+import { nl } from '../lib/format';
+
+const METRICS: { key: keyof SystemState; label: string; unit: string; decimals: number }[] = [
+  { key: 'indoor_temp', label: 'binnen', unit: '°C', decimals: 1 },
+  { key: 'indoor_setpoint', label: 'thermostaat', unit: '°C', decimals: 1 },
+  { key: 'outdoor_temp', label: 'buiten (verwacht)', unit: '°C', decimals: 1 },
+  { key: 'price_eur_kwh', label: 'stroomprijs all-in', unit: '€/kWh', decimals: 3 },
+  { key: 'grid_import', label: 'net', unit: 'W', decimals: 0 },
+  { key: 'pv_power', label: 'zonnepanelen', unit: 'W', decimals: 0 },
+  { key: 'hp_power', label: 'warmtepomp', unit: 'W', decimals: 0 },
+  { key: 'boiler_temp', label: 'boiler', unit: '°C', decimals: 0 },
+  { key: 'buffer_temp', label: 'buffer', unit: '°C', decimals: 0 },
+];
 
 export function StatePanel() {
-  const { state, isLive } = useLiveState();
+  const { view, loading, isLive } = useLiveState();
 
-  if (!state) {
-    return (
-      <Card title="Live waardes">
-        <p className="text-sm text-slate-500">
-          Nog geen state — de optimizer schrijft pas snapshots zodra connectors
-          live staan.
-        </p>
-      </Card>
-    );
-  }
-
-  return (
-    <Card title="Live waardes" trailing={<LiveDot isLive={isLive} />}>
-      <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3">
-        <Metric label="binnen" value={state.indoor_temp} unit="°C" />
-        {typeof state.indoor_setpoint === 'number' && state.indoor_setpoint !== null && (
-          <Metric label="setpoint" value={state.indoor_setpoint} unit="°C" />
-        )}
-        <Metric label="buiten" value={state.outdoor_temp} unit="°C" />
-        {typeof state.indoor_humidity === 'number' && state.indoor_humidity !== null && (
-          <Metric label="lv" value={state.indoor_humidity} unit="%" decimals={0} />
-        )}
-        <Metric label="boiler" value={state.boiler_temp} unit="°C" />
-        <Metric label="buffer" value={state.buffer_temp} unit="°C" />
-        <Metric label="pv" value={state.pv_power} unit="W" decimals={0} />
-        <Metric label="huis" value={state.house_load} unit="W" decimals={0} />
-        <Metric label="warmtepomp" value={state.hp_power} unit="W" decimals={0} />
-        <Metric
-          label="dompelaar"
-          valueText={state.dompelaar_on ? 'AAN' : 'uit'}
-          accent={state.dompelaar_on ? 'amber' : 'slate'}
-        />
-        {typeof state.cop === 'number' && state.cop !== null && (
-          <Metric label="COP" value={state.cop} decimals={2} />
-        )}
-        {typeof state.grid_import === 'number' && state.grid_import !== null && (
-          <Metric label="net" value={state.grid_import} unit="W" decimals={0} />
-        )}
-        {typeof state.price_eur_kwh === 'number' && state.price_eur_kwh !== null && (
-          <Metric
-            label="spot prijs"
-            value={state.price_eur_kwh}
-            unit="€/kWh"
-            decimals={3}
-          />
-        )}
-      </div>
-    </Card>
-  );
-}
-
-function Metric({
-  label,
-  value,
-  valueText,
-  unit,
-  decimals = 1,
-  accent = 'amber',
-}: {
-  label: string;
-  value?: number;
-  valueText?: string;
-  unit?: string;
-  decimals?: number;
-  accent?: 'amber' | 'slate';
-}) {
-  const text = valueText ?? (typeof value === 'number' ? value.toFixed(decimals) : '—');
-  return (
-    <div>
-      <div className="text-[10px] uppercase tracking-widest text-slate-500">{label}</div>
-      <div
-        className={`mt-1 font-mono text-2xl tabular-nums ${
-          accent === 'amber' ? 'text-amber-400' : 'text-slate-300'
-        }`}
-      >
-        {text}
-        {unit && <span className="ml-1 text-xs text-slate-500">{unit}</span>}
-      </div>
-    </div>
-  );
-}
-
-function LiveDot({ isLive }: { isLive: boolean }) {
-  return (
-    <span className="flex items-center gap-2 text-[10px] uppercase tracking-widest text-slate-500">
-      <span className={`h-1.5 w-1.5 rounded-full ${isLive ? 'animate-pulse bg-emerald-400' : 'bg-slate-600'}`} />
-      {isLive ? 'live' : 'oud'}
-    </span>
-  );
-}
-
-function Card({
-  title,
-  trailing,
-  children,
-}: {
-  title: string;
-  trailing?: React.ReactNode;
-  children: React.ReactNode;
-}) {
   return (
     <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
       <header className="mb-4 flex items-center justify-between">
-        <h2 className="text-[10px] uppercase tracking-[0.25em] text-slate-500">
-          {title}
-        </h2>
-        {trailing}
+        <h2 className="text-[10px] uppercase tracking-[0.25em] text-slate-500">Waardes nu</h2>
+        {view && (
+          <span className="flex items-center gap-2 text-xs text-slate-500">
+            <span className={`h-1.5 w-1.5 rounded-full ${isLive ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+            {isLive ? 'actueel' : `verouderd, ${new Date(view.captured_at).toLocaleString('nl-NL')}`}
+          </span>
+        )}
       </header>
-      {children}
+      {!view ? (
+        <p className="text-sm text-slate-500">{loading ? 'Laden…' : 'De optimizer heeft nog niets gemeld.'}</p>
+      ) : (
+        <div className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3">
+          {METRICS.map(({ key, label, unit, decimals }) => {
+            const value = view.state[key];
+            return (
+              <div key={key}>
+                <div className="text-xs text-slate-500">{label}</div>
+                {typeof value === 'number' ? (
+                  <div className="mt-1 font-mono text-2xl tabular-nums text-amber-400">
+                    {nl(value, decimals)}
+                    <span className="ml-1 text-xs text-slate-500">{unit}</span>
+                  </div>
+                ) : (
+                  <div className="mt-2 text-sm text-slate-600">geen meting</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }

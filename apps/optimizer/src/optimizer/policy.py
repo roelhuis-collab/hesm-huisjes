@@ -12,7 +12,7 @@ into Layer 2 — but never overrides Layer 1.
 """
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
@@ -75,6 +75,8 @@ class SystemLimits:
         for name, band in [("living_room", self.living_room), ("bedroom", self.bedroom)]:
             if band.min_c >= band.max_c:
                 errors.append(f"{name}: min_c >= max_c")
+        if self.living_room.min_c < 12 or self.living_room.max_c > 26:
+            errors.append("living_room: band moet tussen 12 en 26°C liggen")
         return errors
 
 
@@ -118,6 +120,8 @@ class Policy:
     custom_weights: StrategyWeights | None = None
     learning_enabled: bool = False              # set True after user activates Layer 3
     overrides: dict[str, Any] = field(default_factory=dict)  # temporary overrides
+    comfort_setpoint_c: float = 20.5            # the temperature Roel normally wants
+    heating_control_enabled: bool = False       # False = advice only, never write
     updated_at: datetime = field(default_factory=datetime.now)
 
     @property
@@ -127,6 +131,25 @@ class Policy:
             return self.custom_weights.normalize()
         return StrategyWeights.from_preset(self.strategy)
 
+    def validate(self) -> list[str]:
+        """Limits plus the fields that depend on them."""
+        errors = self.limits.validate()
+        if not self.limits.living_room.contains(self.comfort_setpoint_c):
+            errors.append("comfort_setpoint_c valt buiten de comfortband van de woonkamer")
+        return errors
+
+    def active_overrides(self, now: datetime) -> dict[str, Any]:
+        """Overrides still running at ``now``. ``duration_hours == 0`` never expires."""
+        active: dict[str, Any] = {}
+        for kind, item in self.overrides.items():
+            hours = float(item.get("duration_hours") or 0)
+            set_at = datetime.fromisoformat(item["set_at"])
+            if set_at.tzinfo is None:
+                set_at = set_at.replace(tzinfo=UTC)
+            if hours <= 0 or now < set_at + timedelta(hours=hours):
+                active[kind] = item
+        return active
+
     def to_firestore(self) -> dict[str, Any]:
         """Serialize for Firestore write."""
         return {
@@ -135,13 +158,15 @@ class Policy:
             "custom_weights": asdict(self.custom_weights) if self.custom_weights else None,
             "learning_enabled": self.learning_enabled,
             "overrides": self.overrides,
+            "comfort_setpoint_c": self.comfort_setpoint_c,
+            "heating_control_enabled": self.heating_control_enabled,
             "updated_at": self.updated_at.isoformat(),
         }
 
     @classmethod
     def from_firestore(cls, data: dict[str, Any]) -> "Policy":
         """Reconstruct from Firestore document."""
-        limits_data = data.get("limits", {})
+        limits_data = dict(data.get("limits", {}))
         living = limits_data.pop("living_room", {})
         bedroom = limits_data.pop("bedroom", {})
         bathroom = limits_data.pop("bathroom", {})
@@ -158,6 +183,8 @@ class Policy:
             custom_weights=StrategyWeights(**custom) if custom else None,
             learning_enabled=data.get("learning_enabled", False),
             overrides=data.get("overrides", {}),
+            comfort_setpoint_c=float(data.get("comfort_setpoint_c", 20.5)),
+            heating_control_enabled=bool(data.get("heating_control_enabled", False)),
             updated_at=datetime.fromisoformat(data["updated_at"]) if data.get("updated_at") else datetime.now(),
         )
 

@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import time
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import httpx
@@ -383,3 +384,21 @@ async def test_real_client_get_status_no_thermostat_raises_malformed() -> None:
     )
     with pytest.raises(ResideoMalformed):
         await client.get_status()
+
+
+async def test_hold_until_sends_local_expiry_and_keeps_cool_setpoint() -> None:
+    api_calls: list[tuple[str, str, dict[str, str], bytes]] = []
+    client = _RealResideoClient(
+        "cid", "sec", "rt", token_transport=_token_handler({}), api_transport=_api_handler(api_calls)
+    )
+    status = await client.get_status()
+    assert status.mode == "Heat"
+    await client.set_setpoint(21.5, datetime(2027, 1, 11, 22, 50, tzinfo=UTC))
+    await client.resume_schedule()
+    await client.aclose()
+
+    hold, resume = (json.loads(c[3]) for c in api_calls if c[0] == "POST")
+    assert hold["thermostatSetpointStatus"] == "HoldUntil"
+    assert hold["nextPeriodTime"] == "23:50:00"  # Europe/Amsterdam
+    assert hold["coolSetpoint"] == 25.0
+    assert resume["thermostatSetpointStatus"] == "NoHold"

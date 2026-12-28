@@ -2,8 +2,9 @@
  * Advanced — the dig-in dashboard. Layered grid:
  *
  *   row 1: live state values + AI chat
- *   row 2: weather chart + price chart (placeholder)
- *   row 3: full-width decisions timeline
+ *   row 2: heating plan
+ *   row 3: weather chart + price chart
+ *   row 4: full-width decisions timeline
  *
  * iPad fits two columns from md breakpoint up; phone falls back to one.
  */
@@ -12,6 +13,7 @@ import { ChevronLeft, Settings as SettingsIcon } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { ChatPanel } from '../components/ChatPanel';
 import { DecisionTimeline } from '../components/DecisionTimeline';
+import { PlanChart } from '../components/PlanChart';
 import { PriceChart } from '../components/PriceChart';
 import { StatePanel } from '../components/StatePanel';
 import { WeatherChart } from '../components/WeatherChart';
@@ -51,6 +53,7 @@ export default function Advanced() {
           <StatePanel />
           <ChatPanel />
         </div>
+        <PlanChart />
         <div className="grid gap-6 md:grid-cols-2">
           <WeatherChart />
           <PriceChart />

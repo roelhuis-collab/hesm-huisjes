@@ -193,9 +193,10 @@ In `/apps/optimizer/src/`:
 - `connectors/openmeteo.py` — async Open-Meteo client (no auth) returning hourly temp + cloud cover for Sittard, with a crude PV estimate (sine elevation × cloud factor). Defaults to 50.99°N/5.87°E; overridable via `OPENMETEO_LATITUDE`/`OPENMETEO_LONGITUDE`/`OPENMETEO_BASE_URL`. Solcast replaces the PV model post-launch (PR4)
 - `connectors/weheat.py` — **read-only** WeHeat third_party API client. OAuth2 authorization_code + PKCE bootstrap (one-time `scripts/weheat_bootstrap.py`) yields a refresh token in Secret Manager (`weheat-refresh-token`); `_RealWeHeatClient` exchanges it for an access token on demand and queries the `weheat==2026.4.8` SDK (`HeatPumpDiscovery`, `HeatPump.async_get_logs`). `MockWeHeatClient` returns coherent synthetic data when the refresh token is absent. No write paths exist on the public API (PR6).
 - `connectors/resideo.py` / `shelly.py` / `growatt.py` — each exposes a real-cloud client class **and** a `MockXxxClient` returning coherent synthetic data, picked by an `xxx_client()` factory based on whether vendor creds are set in env. Real clients are sealed with `NotImplementedError` pending vendor access; mocks let the optimizer cycle run end-to-end on staging. ENTSO-E gained the same fallback (`entsoe_client()`) — no token → mock 24h prices via a typical NL daily curve (PR12)
-- `main.py` — production FastAPI app, **deployed on Cloud Run**. `/health` (public), `/policy` (CRUD), `/learning/respond`, `/override`, `/jobs/learning-check`, `/chat` (streaming SSE — Claude Sonnet 4.6), `/optimize` (runs the full cycle via `optimizer.cycle.run_cycle`). OIDC-token verification for scheduler endpoints via `SCHEDULER_ALLOWED_EMAILS`. Sentry SDK initialised at startup if `SENTRY_DSN` is set (PR5, extended PR10, PR13)
-- `optimizer/v0.py` — rule-based decider. Pure function `plan_next_quarter(state, limits, current_price, avg_price_today, pv_surplus, overrides)` → `Plan` with one of {BOOST, PV-DUMP, COAST, NORMAL, NEG-PRICE, OVERRIDE}. Respects Layer-1 hard limits via clamping helper (PR13)
-- `optimizer/cycle.py` — orchestrates one 15-min cycle: gather state in parallel, compose `StateInput`, plan, apply (clamped), persist `SystemState` + `Decision` to Firestore. Resilient to per-connector failures via `asyncio.gather`-with-fallbacks. Sole entrypoint from `/optimize` (PR13)
+- `main.py` — FastAPI app on Cloud Run. `/health` is public, `/optimize` and `/jobs/learning-check` need the scheduler OIDC token, everything else needs a Firebase token with the `owner` claim (`scripts/create_owner.py`).
+- `optimizer/heating.py` — pure heating planner. Dynamic programming over a one-node house model; picks an hourly setpoint from real quarter prices + weather. The thermal parameters are estimates, so its savings are too. Replaced the rule-based `v0.py`.
+- `state/token_store.py` — writes rotated Honeywell/Zonneplan refresh tokens back to Secret Manager.
+- `optimizer/cycle.py` — orchestrates one 15-min cycle: read connected sources, plan, apply the thermostat setpoint, persist `live/current` + `decisions_v2` + `state_snapshots_v2`. **Never uses mocks**: a source without credentials is `not_connected` and its values stay `None`. Writes only when `heating_control_enabled` is on, always with an expiring hold, and pauses 4 h after a manual thermostat change.
 - `ai/claude.py` — Anthropic-backed conversational layer. `answer_with_context(messages)` streams Server-Sent Events. System prompt composed from live Firestore state (persona + house spec + Layer 1/2 policy + most-recent SystemState + last 24 h of decisions) with one `cache_control: {"type": "ephemeral"}` breakpoint — within a 15-min cycle the prompt is byte-stable and follow-up questions read the cache at ~10% cost. Default model `claude-sonnet-4-6`, overridable via `HESM_CHAT_MODEL` (PR10)
 
 In `/apps/optimizer/`:
@@ -203,7 +204,7 @@ In `/apps/optimizer/`:
 - `tests/` — pytest suite with in-memory `FakeFirestore` fake, 15 tests covering policy / activation / state snapshots / decisions / FCM tokens / learned profile (PR1)
 
 In `/apps/dashboard/`:
-- `src/pages/Simple.tsx` — iPad-default page with current-action sentence, today/month savings, big override button. Imports `useLiveState` and `OverrideSheet` (not yet built — see PR8/9)
+- `src/pages/Simple.tsx` — iPad-default page: control status, the plan in one sentence, measured values, override button. All live data comes from `useLiveState` (`live/current`)
 - `public/manifest.json` — PWA manifest with shortcuts
 
 In root:

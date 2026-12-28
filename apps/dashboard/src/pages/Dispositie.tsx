@@ -6,7 +6,7 @@
  *  - cum YTD teruglevering + Zonnebonus-koppositie (kWh tot 7.500-cap)
  *  - laatste 24 uur aan allocaties als timeline
  *
- * Subscribt op ``disposition_decisions`` in Firestore. Live updates via
+ * Subscribt op ``disposition_decisions_v2`` in Firestore. Live updates via
  * onSnapshot zodat het iPad-scherm meegroeit met de cycle.
  */
 
@@ -36,7 +36,7 @@ function useDispositionDecisions(): DispositionDecision[] {
   const [rows, setRows] = useState<DispositionDecision[]>([]);
   useEffect(() => {
     const q = query(
-      collection(db, 'disposition_decisions'),
+      collection(db, 'disposition_decisions_v2'),
       orderBy('interval_start', 'desc'),
       limit(96),
     );
@@ -89,9 +89,9 @@ export default function Dispositie() {
       <main className="mx-auto max-w-6xl space-y-6 px-6 py-6">
         <div className="grid gap-6 md:grid-cols-3">
           <Card
-            title="Besparing vandaag"
+            title="Mogelijke besparing vandaag"
             value={`€${totalSavingToday.toFixed(2)}`}
-            footnote={`${todays.length} kwartieren geregistreerd`}
+            footnote={`advies, niet uitgevoerd; ${todays.length} kwartieren`}
           />
           <Card
             title="Spot nu"

@@ -143,6 +143,11 @@ export default function Limits() {
         boiler-legionella onder 45&nbsp;°C of vloer-aanvoer boven 55&nbsp;°C wordt
         geweigerd.
       </p>
+      <p className="mb-8 max-w-prose text-sm text-amber-300">
+        HESM stuurt nu alleen de thermostaat. Daarom werkt alleen de band van de
+        woonkamer; de overige grenzen gaan pas gelden zodra HESM die apparaten
+        kan aansturen.
+      </p>
 
       <Section title="Verwarmingscircuit — max aanvoertemperatuur">
         <Row

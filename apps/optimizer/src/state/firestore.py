@@ -8,10 +8,12 @@ endpoints) calls these helpers and stays decoupled from the SDK.
 Collections
 -----------
 ``policy/current``           — singleton, the live ``Policy`` (Layer 1+2)
-``activation/status``        — singleton, the user-facing Layer 3 activation flag
+``activation/status_v2``     — singleton, the user-facing Layer 3 activation flag
 ``learned_profile/current``  — singleton, the trained ``LearnedProfile``
-``state_snapshots/{id}``     — quarter-hourly ``SystemState`` records
-``decisions/{id}``           — every optimizer cycle's persisted ``Decision``
+``live/current``             — singleton, what the dashboard shows now
+``control/heating``          — singleton, last thermostat command
+``state_snapshots_v2/{id}``  — quarter-hourly ``SystemState`` (measured only)
+``decisions_v2/{id}``        — every optimizer cycle's persisted ``Decision``
 ``fcm_tokens/{token}``       — registered push targets (doc id == token)
 
 Datetime handling
@@ -49,7 +51,9 @@ from src.state.models import (
     Decision,
     DispositionDecisionDTO,
     FCMToken,
+    HeatingControl,
     LearnedProfileDTO,
+    LiveView,
     SystemState,
 )
 
@@ -62,16 +66,22 @@ POLICY_COLLECTION = "policy"
 POLICY_DOC = "current"
 
 ACTIVATION_COLLECTION = "activation"
-ACTIVATION_DOC = "status"
+ACTIVATION_DOC = "status_v2"
 
 LEARNED_PROFILE_COLLECTION = "learned_profile"
 LEARNED_PROFILE_DOC = "current"
 
-STATE_SNAPSHOTS_COLLECTION = "state_snapshots"
-DECISIONS_COLLECTION = "decisions"
+# v2: the original collections hold synthetic mock data from before 2027 and must
+# never feed the dashboard, the chat or the learning layer again.
+STATE_SNAPSHOTS_COLLECTION = "state_snapshots_v2"
+DECISIONS_COLLECTION = "decisions_v2"
+LIVE_COLLECTION = "live"
+LIVE_DOC = "current"
+CONTROL_COLLECTION = "control"
+HEATING_CONTROL_DOC = "heating"
 FCM_TOKENS_COLLECTION = "fcm_tokens"
 
-DISPOSITION_DECISIONS_COLLECTION = "disposition_decisions"
+DISPOSITION_DECISIONS_COLLECTION = "disposition_decisions_v2"
 DISPOSITIE_COLLECTION = "dispositie"
 CUM_TERUGLEVERING_DOC = "cum_teruglevering"
 
@@ -179,21 +189,6 @@ def count_state_samples(since: datetime) -> int:
     return sum(1 for _ in coll.stream())
 
 
-def get_recent_state_snapshot() -> SystemState | None:
-    """Return the most-recent ``SystemState``, or ``None`` if none exist.
-
-    Bounded to the last hour of data — Cloud Scheduler runs every 15 min so
-    there are at most ~4 candidates and we don't scan the full collection.
-    """
-    cutoff = (datetime.now() - timedelta(hours=1)).isoformat()
-    coll = _db().collection(STATE_SNAPSHOTS_COLLECTION).where("timestamp", ">=", cutoff)
-    docs = [d.to_dict() or {} for d in coll.stream()]
-    if not docs:
-        return None
-    docs.sort(key=lambda d: str(d.get("timestamp", "")), reverse=True)
-    return SystemState.model_validate(docs[0])
-
-
 def get_recent_decisions(hours: int = 24) -> list[Decision]:
     """Return decisions from the last N hours, most-recent first."""
     cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
@@ -224,6 +219,29 @@ def get_data_start_date() -> datetime | None:
 def save_decision(decision: Decision) -> None:
     """Persist one optimizer cycle's decision. Doc id is auto-generated."""
     _db().collection(DECISIONS_COLLECTION).add(decision.model_dump(mode="json"))
+
+
+# Live view + thermostat control state ----------------------------------------
+
+
+def save_live_view(view: LiveView) -> None:
+    _db().collection(LIVE_COLLECTION).document(LIVE_DOC).set(view.model_dump(mode="json"))
+
+
+def get_live_view() -> LiveView | None:
+    snap = _db().collection(LIVE_COLLECTION).document(LIVE_DOC).get()
+    return LiveView.model_validate(snap.to_dict()) if snap.exists else None
+
+
+def get_heating_control() -> HeatingControl:
+    snap = _db().collection(CONTROL_COLLECTION).document(HEATING_CONTROL_DOC).get()
+    return HeatingControl.model_validate(snap.to_dict() or {}) if snap.exists else HeatingControl()
+
+
+def save_heating_control(control: HeatingControl) -> None:
+    _db().collection(CONTROL_COLLECTION).document(HEATING_CONTROL_DOC).set(
+        control.model_dump(mode="json")
+    )
 
 
 # Dispositie-engine: per-kwartier beslissingen + cum YTD teruglevering ---------

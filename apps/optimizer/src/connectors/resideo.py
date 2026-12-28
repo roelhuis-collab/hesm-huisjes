@@ -24,9 +24,11 @@ import math
 import os
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -36,6 +38,7 @@ from src.connectors.base import (
     ConnectorMalformed,
     ConnectorUnavailable,
 )
+from src.state.token_store import rotation_saver
 
 # ---------------------------------------------------------------------------
 # Constants — Honeywell Home / Resideo developer-portal endpoints.
@@ -53,6 +56,7 @@ ACCESS_TOKEN_EARLY_REFRESH_S = 60.0
 # Celsius back in writes. Roel's account is metric.
 DEFAULT_THERMOSTAT_MODE = "Heat"
 DEFAULT_HOLD_TYPE = "TemporaryHold"  # next scheduled period clears the override
+_LOCAL_TZ = ZoneInfo("Europe/Amsterdam")
 
 
 # ---------------------------------------------------------------------------
@@ -88,11 +92,14 @@ class ResideoStatus:
     setpoint_c: float
     humidity_pct: float | None
     is_heating: bool
+    mode: str = DEFAULT_THERMOSTAT_MODE      # system mode: Heat / Cool / Off / Auto
+    hold_status: str | None = None           # NoHold / HoldUntil / PermanentHold / …
 
 
 class ResideoClient(Protocol):
     async def get_status(self) -> ResideoStatus: ...
-    async def set_setpoint(self, target_c: float) -> None: ...
+    async def set_setpoint(self, target_c: float, hold_until: datetime | None = None) -> None: ...
+    async def resume_schedule(self) -> None: ...
     async def aclose(self) -> None: ...
 
 
@@ -125,8 +132,11 @@ class MockResideoClient:
             is_heating=is_heating,
         )
 
-    async def set_setpoint(self, target_c: float) -> None:
+    async def set_setpoint(self, target_c: float, hold_until: datetime | None = None) -> None:
         self._setpoint = float(target_c)
+
+    async def resume_schedule(self) -> None:
+        return None
 
     async def aclose(self) -> None:
         return None
@@ -242,6 +252,7 @@ class _RealResideoClient:
         api_base_url: str = API_BASE_URL,
         token_transport: httpx.AsyncBaseTransport | None = None,
         api_transport: httpx.AsyncBaseTransport | None = None,
+        on_token_rotated: Callable[[str], None] | None = None,
     ) -> None:
         if not client_id or not client_secret or not refresh_token:
             raise ResideoAuthError("Resideo client requires id + secret + refresh token")
@@ -251,6 +262,8 @@ class _RealResideoClient:
         self._api_base_url = api_base_url.rstrip("/")
         self._token_transport = token_transport
         self._api_transport = api_transport
+        self._on_token_rotated = on_token_rotated
+        self._changeable: dict[str, Any] = {}
 
         self._access: _AccessToken | None = None
         self._http: httpx.AsyncClient | None = None
@@ -283,11 +296,10 @@ class _RealResideoClient:
                 self._client_secret,
                 transport=self._token_transport,
             )
-            # Persist the rotated refresh token in-process. The
-            # Secret-Manager write-back happens in main.py via a hook
-            # registered at startup; we don't reach into GCP from inside
-            # the connector to keep it testable in isolation.
-            self._refresh_token = new_refresh
+            if new_refresh != self._refresh_token:
+                self._refresh_token = new_refresh
+                if self._on_token_rotated is not None:
+                    self._on_token_rotated(new_refresh)
         return self._access.value
 
     async def _api_get(self, path: str, *, params: dict[str, str]) -> dict[str, Any]:
@@ -394,6 +406,7 @@ class _RealResideoClient:
         changeable = data.get("changeableValues") or {}
         if not isinstance(changeable, dict):
             changeable = {}
+        self._changeable = changeable
         setpoint = _as_float(changeable.get("heatSetpoint"))
         operation = data.get("operationStatus") or {}
         if not isinstance(operation, dict):
@@ -414,16 +427,43 @@ class _RealResideoClient:
             setpoint_c=setpoint,
             humidity_pct=humidity,
             is_heating=is_heating,
+            mode=str(changeable.get("mode") or "Off"),
+            hold_status=changeable.get("thermostatSetpointStatus"),
         )
 
-    async def set_setpoint(self, target_c: float) -> None:
-        loc, dev = await self._ensure_ids()
-        target = round(float(target_c), 1)
-        body = {
-            "mode": DEFAULT_THERMOSTAT_MODE,
-            "heatSetpoint": target,
+    async def set_setpoint(self, target_c: float, hold_until: datetime | None = None) -> None:
+        """Hold ``target_c``; with ``hold_until`` the thermostat itself ends the hold.
+
+        That expiry is the failsafe: if HESM dies, the thermostat returns to its
+        own schedule without any further command. Callers must check that the
+        system mode is Heat first, because this call sends ``mode=Heat``.
+        """
+        body: dict[str, Any] = {
+            "heatSetpoint": round(float(target_c), 1),
             "thermostatSetpointStatus": DEFAULT_HOLD_TYPE,
         }
+        if hold_until is not None:
+            body["thermostatSetpointStatus"] = "HoldUntil"
+            body["nextPeriodTime"] = hold_until.astimezone(_LOCAL_TZ).strftime("%H:%M:00")
+        await self._write(body)
+
+    async def resume_schedule(self) -> None:
+        """Drop any hold so the thermostat follows its own programme again."""
+        if "heatSetpoint" not in self._changeable:
+            await self.get_status()
+        await self._write(
+            {
+                "heatSetpoint": self._changeable["heatSetpoint"],
+                "thermostatSetpointStatus": "NoHold",
+            }
+        )
+
+    async def _write(self, body: dict[str, Any]) -> None:
+        loc, dev = await self._ensure_ids()
+        body["mode"] = DEFAULT_THERMOSTAT_MODE
+        # Honeywell expects both setpoints; pass the cooling one back unchanged.
+        if self._changeable.get("coolSetpoint") is not None:
+            body["coolSetpoint"] = self._changeable["coolSetpoint"]
         await self._api_post(
             f"/devices/thermostats/{dev}",
             params={"locationId": loc},
@@ -436,13 +476,29 @@ class _RealResideoClient:
 # ---------------------------------------------------------------------------
 
 
+_shared: tuple[tuple[str, str, str], _RealResideoClient] | None = None
+
+
 def resideo_client() -> ResideoClient:
-    """Return a real client when all three env vars are set, mock otherwise."""
+    """Return a real client when all three env vars are set, mock otherwise.
+
+    The real client is shared within the process: the env var keeps the token
+    from startup, while this instance holds the rotated one.
+    """
+    global _shared
     cid = os.environ.get("RESIDEO_CLIENT_ID", "").strip()
     sec = os.environ.get("RESIDEO_CLIENT_SECRET", "").strip()
     refresh = os.environ.get("RESIDEO_REFRESH_TOKEN", "").strip()
     if cid and sec and refresh:
-        return _RealResideoClient(cid, sec, refresh)
+        key = (cid, sec, refresh)
+        if _shared is None or _shared[0] != key:
+            _shared = (
+                key,
+                _RealResideoClient(
+                    cid, sec, refresh, on_token_rotated=rotation_saver("resideo-refresh-token")
+                ),
+            )
+        return _shared[1]
     return MockResideoClient()
 
 

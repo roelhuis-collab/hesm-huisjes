@@ -20,8 +20,8 @@ import { SettingsLayout } from './Layout';
 const PRESET_LABELS: { id: StrategyId; label: string; tagline: string }[] = [
   { id: 'max_saving', label: 'Maximaal besparen', tagline: 'Comfort maakt plaats voor lage kosten.' },
   { id: 'comfort_first', label: 'Comfort eerst', tagline: 'Klimaat strak, kosten secundair.' },
-  { id: 'max_self_consumption', label: 'Max eigenverbruik', tagline: 'PV zoveel mogelijk zelf verstoken.' },
-  { id: 'eco_green_hours', label: 'Groene uren', tagline: 'Plan rond windrijke / zonnige momenten.' },
+  { id: 'max_self_consumption', label: 'Max eigenverbruik', tagline: 'Kosten en comfort in balans. Zonnestroom telt nog niet mee.' },
+  { id: 'eco_green_hours', label: 'Groene uren', tagline: 'Kosten en comfort in balans. Groene uren tellen nog niet mee.' },
   { id: 'custom', label: 'Custom', tagline: 'Stel de gewichten zelf in.' },
 ];
 
