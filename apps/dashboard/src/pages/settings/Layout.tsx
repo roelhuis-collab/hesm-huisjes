@@ -7,6 +7,7 @@ import type { ReactNode } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 
 const TABS: { to: string; label: string }[] = [
+  { to: '/settings/heating', label: 'Verwarming' },
   { to: '/settings/limits', label: 'Limieten' },
   { to: '/settings/strategy', label: 'Strategie' },
   { to: '/settings/learning', label: 'Lerend' },

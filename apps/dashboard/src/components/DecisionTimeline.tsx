@@ -1,7 +1,7 @@
 /**
  * Last-24h decisions timeline.
  *
- * Subscribes to ``decisions`` collection (descending timestamp, limit 30)
+ * Subscribes to ``decisions_v2`` collection (descending timestamp, limit 30)
  * and renders each as a row with the tag, time, and Dutch reason. Empty
  * state when the optimizer hasn't run yet.
  */
@@ -16,7 +16,7 @@ interface Decision {
   tag: string;
   reason: string;
   rationale: string;
-  estimated_savings_eur?: number | null;
+  status?: string | null;
 }
 
 const TAG_COLORS: Record<string, string> = {
@@ -33,7 +33,7 @@ export function DecisionTimeline() {
 
   useEffect(() => {
     const q = query(
-      collection(db, 'decisions'),
+      collection(db, 'decisions_v2'),
       orderBy('timestamp', 'desc'),
       limit(30),
     );
@@ -51,7 +51,7 @@ export function DecisionTimeline() {
     <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
       <header className="mb-4 flex items-center justify-between">
         <h2 className="text-[10px] uppercase tracking-[0.25em] text-slate-500">
-          Beslissingen — laatste 24 uur
+          Laatste 30 beslissingen
         </h2>
         <span className="text-[10px] uppercase tracking-widest text-slate-600">
           {rows.length}
@@ -60,7 +60,7 @@ export function DecisionTimeline() {
 
       {rows.length === 0 ? (
         <p className="py-6 text-center text-sm text-slate-500">
-          Nog geen beslissingen — de optimizer draait pas zodra connectors live staan.
+          Nog geen beslissingen.
         </p>
       ) : (
         <ol className="space-y-2 max-h-96 overflow-y-auto pr-1">
@@ -81,11 +81,9 @@ export function DecisionTimeline() {
                   {d.tag}
                 </span>
                 <span className="flex-1 text-sm text-slate-300">{d.reason}</span>
-                {typeof d.estimated_savings_eur === 'number' && d.estimated_savings_eur > 0 && (
-                  <span className="font-mono tabular-nums text-xs text-emerald-400">
-                    +€{d.estimated_savings_eur.toFixed(2)}
-                  </span>
-                )}
+                <span className={`text-xs ${d.status === 'applied' ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {d.status === 'applied' ? 'uitgevoerd' : 'niet gestuurd'}
+                </span>
               </li>
             );
           })}

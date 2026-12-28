@@ -1,113 +1,109 @@
 /**
- * useLiveState — Firestore realtime subscription powering the Simple page.
+ * useLiveState — subscribes to ``live/current``, the one document the
+ * optimizer overwrites every 15 minutes.
  *
- * Subscribes to:
- *   * the most recent ``state_snapshots`` document (by descending timestamp)
- *   * the most recent ``decisions`` document
- *
- * Returns the shape ``Simple.tsx`` already expects:
- *
- *   { state, today, currentDecision, isLive }
- *
- * - ``state``           : latest SystemState — null while loading or empty
- * - ``today``           : { saved, month_saved } — savings panel; both 0
- *                         until the optimizer wires real cost tracking
- * - ``currentDecision`` : { tag, action, reason } — the most recent decision
- * - ``isLive``          : true when both subscriptions have delivered at least
- *                         one snapshot AND the latest update is < 30 min old
+ * ``null`` in ``state`` means "not measured" and must be shown as such.
+ * ``isLive`` looks at when the optimizer captured the data, not at when the
+ * browser received it, and turns false by itself when updates stop.
  */
 
-import {
-  type DocumentData,
-  collection,
-  limit,
-  onSnapshot,
-  orderBy,
-  query,
-} from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { useEffect, useState } from 'react';
 import { db } from '../lib/firebase';
 
 export interface SystemState {
   timestamp: string;
-  pv_power: number;
-  house_load: number;
-  hp_power: number;
-  dompelaar_on: boolean;
-  boiler_temp: number;
-  buffer_temp: number;
-  indoor_temp: number;
-  outdoor_temp: number;
-  cop?: number | null;
-  grid_import?: number | null;
-  price_eur_kwh?: number | null;
-  indoor_setpoint?: number | null;
-  indoor_humidity?: number | null;
+  pv_power: number | null;
+  house_load: number | null;
+  hp_power: number | null;
+  boiler_temp: number | null;
+  buffer_temp: number | null;
+  indoor_temp: number | null;
+  outdoor_temp: number | null;
+  cop: number | null;
+  grid_import: number | null;
+  price_eur_kwh: number | null;
+  indoor_setpoint: number | null;
+  indoor_humidity: number | null;
 }
 
-export interface CurrentDecision {
+export type ControlStatus =
+  | 'applied'
+  | 'advice_no_thermostat'
+  | 'advice_disabled'
+  | 'paused_manual'
+  | 'off_by_user'
+  | 'thermostat_not_heating'
+  | 'write_failed';
+
+export interface LiveDecision {
   tag: string;
-  action: string;
   reason: string;
+  setpoint_c: number | null;
+  status: ControlStatus | null;
+  estimated_savings_eur: number | null;
 }
 
-export interface TodayTotals {
-  saved: number;
-  month_saved: number;
+export interface HeatingSlot {
+  start: string;
+  price_eur_kwh: number;
+  outdoor_c: number;
+  setpoint_c: number;
+  expected_indoor_c: number;
 }
 
-export interface LiveState {
-  state?: SystemState;
-  today?: TodayTotals;
-  currentDecision?: CurrentDecision;
-  isLive: boolean;
+export interface SourceStatus {
+  status: 'ok' | 'error' | 'not_connected';
+  detail: string | null;
 }
+
+export interface LiveView {
+  captured_at: string;
+  state: SystemState;
+  sources: Record<string, SourceStatus>;
+  decision: LiveDecision;
+  comfort_setpoint_c: number;
+  indoor_assumed: boolean;
+  slots: HeatingSlot[];
+}
+
+/** What the control status means for the house, in one line. */
+export const CONTROL_LABELS: Record<ControlStatus, string> = {
+  applied: 'HESM stuurt de thermostaat',
+  advice_no_thermostat: 'Alleen advies: geen thermostaatdata',
+  advice_disabled: 'Alleen advies: sturing staat uit',
+  paused_manual: 'Gepauzeerd: thermostaat is met de hand verzet',
+  off_by_user: 'Uitgezet: thermostaat volgt eigen schema',
+  thermostat_not_heating: 'Thermostaat staat niet op verwarmen',
+  write_failed: 'Sturen mislukt: thermostaat nam de opdracht niet aan',
+};
 
 const FRESHNESS_WINDOW_MS = 30 * 60 * 1000;
 
-export function useLiveState(): LiveState {
-  const [state, setState] = useState<SystemState | undefined>();
-  const [decision, setDecision] = useState<CurrentDecision | undefined>();
-  const [latestUpdate, setLatestUpdate] = useState<number>(0);
+export function useLiveState(): { view: LiveView | null; loading: boolean; isLive: boolean } {
+  const [view, setView] = useState<LiveView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(
+    () =>
+      onSnapshot(
+        doc(db, 'live', 'current'),
+        (snap) => {
+          setView((snap.data() as LiveView | undefined) ?? null);
+          setNow(Date.now());
+          setLoading(false);
+        },
+        () => setLoading(false),
+      ),
+    [],
+  );
 
   useEffect(() => {
-    const q = query(
-      collection(db, 'state_snapshots'),
-      orderBy('timestamp', 'desc'),
-      limit(1),
-    );
-    return onSnapshot(q, (snap) => {
-      const doc = snap.docs[0]?.data() as DocumentData | undefined;
-      if (doc) {
-        setState(doc as SystemState);
-        setLatestUpdate(Date.now());
-      }
-    });
+    const id = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(id);
   }, []);
 
-  useEffect(() => {
-    const q = query(
-      collection(db, 'decisions'),
-      orderBy('timestamp', 'desc'),
-      limit(1),
-    );
-    return onSnapshot(q, (snap) => {
-      const doc = snap.docs[0]?.data() as DocumentData | undefined;
-      if (doc) {
-        setDecision({
-          tag: String(doc.tag),
-          action: String(doc.action ?? ''),
-          reason: String(doc.reason ?? ''),
-        });
-      }
-    });
-  }, []);
-
-  // ``today`` is a stub until the optimizer persists per-day savings;
-  // PR after PR9 (when real cost numbers exist) will replace this.
-  const today: TodayTotals = { saved: 0, month_saved: 0 };
-
-  const isLive = latestUpdate > 0 && Date.now() - latestUpdate < FRESHNESS_WINDOW_MS;
-
-  return { state, today, currentDecision: decision, isLive };
+  const isLive = view !== null && now - Date.parse(view.captured_at) < FRESHNESS_WINDOW_MS;
+  return { view, loading, isLive };
 }

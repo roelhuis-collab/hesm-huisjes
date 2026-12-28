@@ -13,8 +13,8 @@ import { type ChatMessage, streamChat } from '../lib/sseChat';
 
 const SUGGESTIONS = [
   'Wat doet het systeem nu?',
-  'Waarom is de dompelaar aan?',
-  'Hoeveel zou ik vandaag besparen?',
+  'Waarom deze temperatuur nu?',
+  'Hoeveel zou het plan besparen?',
 ];
 
 export function ChatPanel() {

@@ -39,7 +39,7 @@ Layer 1 en 2 leven vanaf dag 1. Layer 3 zit ingebouwd maar slaapt — `learning_
 
 ## Dispositie-engine (kwartier-besparingsmodule)
 
-Naast `optimizer/v0.py` draait per kwartier een **dispositie-engine** (`optimizer/dispositie.py`) die het verwachte PV-overschot toewijst aan de meest waardevolle bestemming. Vier bestemmingen, gerangschikt op marginale winst t.o.v. terugleveren (= baseline):
+Naast de verwarmingsplanner (`optimizer/heating.py`) draait per kwartier een **dispositie-engine** (`optimizer/dispositie.py`) die het verwachte PV-overschot toewijst aan de meest waardevolle bestemming. Vier bestemmingen, gerangschikt op marginale winst t.o.v. terugleveren (= baseline):
 
 1. **Zelf verbruiken** — een verschuifbare last activeren (WeHeat-tapwater, buffer-overheat, EV-laden, witgoed).
 2. **Opslaan** — accu laden (zodra die er staat).
@@ -83,7 +83,7 @@ hesm-huisjes/
 │   │   ├── src/
 │   │   │   ├── main.py        # FastAPI entrypoint
 │   │   │   ├── optimizer/
-│   │   │   │   ├── v0.py        # rule-based decision engine
+│   │   │   │   ├── heating.py   # verwarmingsplanner op prijs + weer
 │   │   │   │   ├── dispositie.py# kwartier-dispositie-engine (saldering/no-saldering)
 │   │   │   │   ├── dispositie_providers.py # forecast + load providers
 │   │   │   │   ├── policy.py    # Layer 1 (limits) + Layer 2 (strategy)
@@ -121,7 +121,7 @@ hesm-huisjes/
 
 | Component | Status |
 |---|---|
-| `optimizer/v0.py` | ✓ werkend (rule-based, getest) |
+| `optimizer/heating.py` | ✓ getest; stuurt pas na koppeling thermostaat |
 | `optimizer/policy.py` | ✓ Layer 1+2 |
 | `optimizer/learning.py` | ✓ scaffold, dormant tot push-activatie |
 | `jobs/learning_check.py` | ✓ daily cron, detecteert 6w-mark |
@@ -129,7 +129,7 @@ hesm-huisjes/
 | `main.py` | ✓ FastAPI Cloud Run entrypoint |
 | `dashboard/Simple.tsx` | ✓ iPad-default view |
 | `dashboard/Advanced.tsx` | – uit preview converteren naar productie |
-| Connectors | – mock-data nu; vullen zodra hardware staat |
+| Connectors | prijzen + weer live; apparaten tonen "niet gekoppeld" tot de logins er zijn |
 
 ## Setup (development)
 

@@ -1,12 +1,18 @@
 /**
- * Settings landing — links to the four sub-pages.
+ * Settings landing — links to the sub-pages.
  */
 
-import { Activity, Cable, Sliders, Thermometer } from 'lucide-react';
+import { Activity, Cable, Flame, Sliders, Thermometer } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { SettingsLayout } from './Layout';
 
 const ITEMS = [
+  {
+    to: '/settings/heating',
+    icon: Flame,
+    title: 'Verwarming',
+    desc: 'Normale temperatuur, en of HESM de thermostaat mag sturen.',
+  },
   {
     to: '/settings/limits',
     icon: Thermometer,

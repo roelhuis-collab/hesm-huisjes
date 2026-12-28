@@ -1,20 +1,9 @@
 /**
- * Firebase Auth context — anonymous-by-default.
+ * Auth context — e-mail/password, owner only.
  *
- * We zaten vast in de iOS-PWA-trap met Google sign-in: redirect-chain liep
- * door cross-origin proxies en de WebView verloor de auth-state. Voor een
- * persoonlijk huis-systeem op een onbekende .netlify.app-URL is dat
- * onevenredig veel pijn voor de waarde die login toevoegt.
- *
- * Oplossing zolang ``controllable=false`` blijft: anonymous Firebase Auth.
- * Klant opent de app, AuthProvider doet ``signInAnonymously`` op de
- * achtergrond, Firestore-rules (``request.auth != null``) blijven gerespecteerd,
- * geen popup, geen redirect, geen iOS-WebView-issue.
- *
- * Wanneer de engine straks fysiek gaat schakelen (controllable=true) zetten
- * we Google sign-in terug — dan willen we de identiteit echt weten — maar
- * via een server-side auth-check op Cloud Run, niet via een client-side
- * Firebase-popup in een iOS-PWA.
+ * HESM can control the heating, so an anonymous session is no longer enough.
+ * The server and the Firestore rules enforce the ``owner`` claim; the check
+ * here only gives a clear message instead of an app full of errors.
  */
 
 import {
@@ -22,8 +11,8 @@ import {
   browserLocalPersistence,
   onAuthStateChanged,
   setPersistence,
-  signInAnonymously,
   signOut as fbSignOut,
+  signInWithEmailAndPassword,
 } from 'firebase/auth';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -33,19 +22,28 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   signInError: string | null;
-  signIn: () => Promise<void>;
+  signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 function describeAuthError(err: unknown): string {
-  if (err && typeof err === 'object') {
-    const e = err as { code?: string; message?: string };
-    if (e.code) return `${e.code}${e.message ? ': ' + e.message : ''}`;
-    if (e.message) return e.message;
+  const code = (err as { code?: string } | null)?.code;
+  switch (code) {
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'E-mailadres of wachtwoord klopt niet.';
+    case 'auth/too-many-requests':
+      return 'Te veel pogingen. Wacht even en probeer het opnieuw.';
+    case 'auth/network-request-failed':
+      return 'Geen verbinding. Controleer je internet.';
+    case 'auth/operation-not-allowed':
+      return 'Inloggen met wachtwoord staat nog uit in Firebase.';
+    default:
+      return `Inloggen mislukt (${code ?? String(err)}).`;
   }
-  return String(err);
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -53,47 +51,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [signInError, setSignInError] = useState<string | null>(null);
 
-  useEffect(() => {
-    setPersistence(auth, browserLocalPersistence).catch((err) => {
-      console.error('persistence setup failed:', err);
-    });
-
-    const unsub = onAuthStateChanged(auth, (u) => {
-      if (u) {
-        setUser(u);
-        setLoading(false);
-        return;
-      }
-      // Geen user → anoniem inloggen. ``signInAnonymously`` doet één call
-      // zonder navigatie of postMessage en triggert onAuthStateChanged opnieuw
-      // met de nieuwe user. Bij netwerkfout valt-ie terug op signInError-UI.
-      signInAnonymously(auth).catch((err) => {
-        console.error('anonymous sign-in failed:', err);
-        setSignInError(describeAuthError(err));
-        setLoading(false);
-      });
-    });
-
-    return unsub;
-  }, []);
+  useEffect(
+    () =>
+      onAuthStateChanged(auth, async (candidate) => {
+        if (!candidate) {
+          setUser(null);
+          setLoading(false);
+          return;
+        }
+        try {
+          // Offline this uses the cached token, so the installed app still opens.
+          const { claims } = await candidate.getIdTokenResult();
+          if (claims.owner === true) {
+            setUser(candidate);
+            setSignInError(null);
+          } else {
+            // Also ends anonymous sessions left over from earlier versions.
+            if (!candidate.isAnonymous) setSignInError('Dit account heeft geen toegang tot dit huis.');
+            await fbSignOut(auth);
+          }
+        } catch (err) {
+          setSignInError(describeAuthError(err));
+        } finally {
+          setLoading(false);
+        }
+      }),
+    [],
+  );
 
   const value = useMemo<AuthContextValue>(
     () => ({
       user,
       loading,
       signInError,
-      signIn: async () => {
+      signIn: async (email, password) => {
         setSignInError(null);
         try {
-          await signInAnonymously(auth);
+          await setPersistence(auth, browserLocalPersistence);
+          await signInWithEmailAndPassword(auth, email, password);
         } catch (err) {
           setSignInError(describeAuthError(err));
-          throw err;
         }
       },
-      signOut: async () => {
-        await fbSignOut(auth);
-      },
+      signOut: () => fbSignOut(auth),
     }),
     [user, loading, signInError],
   );

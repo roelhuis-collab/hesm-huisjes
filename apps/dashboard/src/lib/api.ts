@@ -2,12 +2,8 @@
  * Typed Cloud Run API client.
  *
  * Every call automatically attaches the current user's Firebase ID token
- * as ``Authorization: Bearer <token>``. The Cloud Run service ignores it
- * today (--allow-unauthenticated) but server-side gating lands in a
- * follow-up PR; sending the header now keeps the client honest.
- *
- * Calls that don't need auth (``GET /health``) are still routed through
- * here so we have one base-URL location.
+ * as ``Authorization: Bearer <token>``. The server rejects every call
+ * without the ``owner`` claim.
  */
 
 import { type User } from 'firebase/auth';
@@ -56,6 +52,8 @@ export interface Policy {
   custom_weights: StrategyWeights | null;
   learning_enabled: boolean;
   overrides: Record<string, unknown>;
+  comfort_setpoint_c: number;
+  heating_control_enabled: boolean;
   updated_at: string;
 }
 
@@ -63,25 +61,8 @@ export interface PolicyUpdate {
   strategy?: Strategy;
   custom_weights?: StrategyWeights;
   limits?: Partial<SystemLimits>;
-}
-
-export interface HealthWiring {
-  firestore: boolean;
-  homewizard_connector: boolean;
-  entsoe_connector: boolean;
-  openmeteo_connector: boolean;
-  weheat_connector: boolean;
-  resideo_connector: boolean;
-  shelly_connector: boolean;
-  growatt_connector: boolean;
-  ai_chat: boolean;
-  optimizer_v0: boolean;
-}
-
-export interface HealthResponse {
-  status: string;
-  service: string;
-  wiring: HealthWiring;
+  comfort_setpoint_c?: number;
+  heating_control_enabled?: boolean;
 }
 
 export interface LearningRespondResponse {
@@ -102,6 +83,17 @@ export class ApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+/** Readable message for the UI, preferring the server's own explanation. */
+export function errorText(e: unknown): string {
+  if (e instanceof ApiError) {
+    const detail = (e.body as { detail?: unknown } | null)?.detail;
+    if (typeof detail === 'string') return detail;
+    const errors = (detail as { validation_errors?: string[] } | undefined)?.validation_errors;
+    if (errors?.length) return errors.join('; ');
+  }
+  return e instanceof Error ? e.message : String(e);
 }
 
 async function request<T>(
@@ -135,10 +127,6 @@ async function request<T>(
 // Public surface
 // ---------------------------------------------------------------------------
 
-export async function getHealth(): Promise<HealthResponse> {
-  return request<HealthResponse>('/health', null);
-}
-
 export async function getPolicy(user: User): Promise<Policy> {
   return request<Policy>('/policy', user);
 }
@@ -151,6 +139,19 @@ export async function updatePolicy(
     method: 'PUT',
     body: JSON.stringify(update),
   });
+}
+
+export type OverrideKind = 'holiday' | 'guest_mode' | 'manual_off' | 'boost_heating';
+
+export async function setOverride(user: User, kind: OverrideKind, hours: number): Promise<void> {
+  await request('/override', user, {
+    method: 'POST',
+    body: JSON.stringify({ kind, duration_hours: hours }),
+  });
+}
+
+export async function clearOverrides(user: User): Promise<void> {
+  await request('/override', user, { method: 'DELETE' });
 }
 
 export async function respondToLearning(
