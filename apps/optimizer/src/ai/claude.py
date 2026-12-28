@@ -50,13 +50,14 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from src.optimizer.policy import Policy
 from src.state.firestore import (
+    get_live_view,
     get_policy,
     get_recent_decisions,
-    get_recent_state_snapshot,
 )
 from src.state.models import Decision, SystemState
 
@@ -78,24 +79,27 @@ referring to the policy and the live state below.
 
 # House
 - Heat pump:   WeHeat Blackbird P80 (8 kW thermal, R290)
-- DHW:         Inventum 500 L boiler tank, 3 kW dompelaar (immersion heater)
+- DHW:         Inventum 500 L boiler tank
 - Buffer:      WeHeat 100 L
 - Thermostat:  Honeywell Lyric T6 wired
 - PV:          Growatt MOD 9000 TL3-X, 26 panels, ~11 000 kWh/year
-- Smart meter: HomeWizard Wi-Fi P1
 
 # Heating circuit limits — never recommend exceeding these
 - Floor circuit max flow: 50 °C (parquet)
 - Bathroom max flow:      55 °C
 - Radiator max flow:      50 °C
 - Boiler legionella floor 45 °C, hard ceiling 65 °C
-- Dompelaar only with PV surplus > 2.5 kW or negative spot price; \
-hard price ceiling €0.10/kWh
 
 # How to answer
 - Answer in Dutch.
 - Be concrete: cite the actual numbers from the state below.
-- If something is uncertain or data is missing, say so.
+- If something is uncertain or data is missing, say so. "n/a" means not \
+measured; never fill it in with an estimate.
+- HESM can only control the living-room thermostat. It cannot control hot \
+water, the heat pump itself or an immersion heater. Never claim it did.
+- Only status "applied" means the thermostat follows the plan. Any other \
+status means the decision was advice only.
+- Savings figures are model estimates, not measurements.
 - The optimizer's most recent decision is the source of truth for \
 \"what is happening now\". Quote its reason verbatim if relevant.
 - If the user asks for an action that would violate a limit, refuse \
@@ -127,19 +131,23 @@ def _format_state(state: SystemState | None) -> str:
             "produced a reading — say so plainly if the user asks about live values.\n"
         )
 
-    grid = "n/a" if state.grid_import is None else f"{state.grid_import:.0f} W"
-    cop = "n/a" if state.cop is None else f"{state.cop:.2f}"
-    price = (
-        "n/a" if state.price_eur_kwh is None else f"€{state.price_eur_kwh:.3f}/kWh"
-    )
+    def show(value: float | None, unit: str, decimals: int = 0) -> str:
+        return "n/a" if value is None else f"{value:.{decimals}f} {unit}".rstrip()
+
+    price = "n/a" if state.price_eur_kwh is None else f"€{state.price_eur_kwh:.3f}/kWh"
     return (
         f"# Current state (captured {state.timestamp.isoformat(timespec='minutes')})\n"
-        f"- Indoor:    {state.indoor_temp:.1f} °C    Outdoor: {state.outdoor_temp:.1f} °C\n"
-        f"- Boiler:    {state.boiler_temp:.0f} °C     Buffer:  {state.buffer_temp:.0f} °C\n"
-        f"- PV:        {state.pv_power:.0f} W      House load: {state.house_load:.0f} W\n"
-        f"- HP:        {state.hp_power:.0f} W      Dompelaar: "
-        f"{'AAN' if state.dompelaar_on else 'uit'}\n"
-        f"- Grid:      {grid}        Spot price: {price}    COP: {cop}\n"
+        f"- Indoor:     {show(state.indoor_temp, '°C', 1)}\n"
+        f"- Setpoint:   {show(state.indoor_setpoint, '°C', 1)}\n"
+        f"- Outdoor:    {show(state.outdoor_temp, '°C', 1)}\n"
+        f"- Boiler:     {show(state.boiler_temp, '°C')}\n"
+        f"- Buffer:     {show(state.buffer_temp, '°C')}\n"
+        f"- PV:         {show(state.pv_power, 'W')}\n"
+        f"- House load: {show(state.house_load, 'W')}\n"
+        f"- Heat pump:  {show(state.hp_power, 'W')}\n"
+        f"- COP:        {show(state.cop, '', 2)}\n"
+        f"- Grid:       {show(state.grid_import, 'W')}\n"
+        f"- All-in price: {price}\n"
     )
 
 
@@ -150,8 +158,16 @@ def _format_decisions(decisions: list[Decision], limit: int = 6) -> str:
     lines = ["# Recent decisions (newest first)"]
     for d in decisions[:limit]:
         ts = d.timestamp.isoformat(timespec="minutes")
-        lines.append(f"- {ts} [{d.tag}] {d.reason}")
+        lines.append(f"- {ts} [{d.tag}, status={d.status}] {d.reason}")
     return "\n".join(lines) + "\n"
+
+
+def _recent_state() -> SystemState | None:
+    """State from the live view, unless the optimizer has been silent for an hour."""
+    view = get_live_view()
+    if view is None or datetime.now(UTC) - view.captured_at > timedelta(hours=1):
+        return None
+    return view.state
 
 
 def build_system_prompt() -> str:
@@ -161,7 +177,7 @@ def build_system_prompt() -> str:
     the values are stable, so back-to-back requests cache cleanly.
     """
     policy = get_policy()
-    state = get_recent_state_snapshot()
+    state = _recent_state()
     decisions = get_recent_decisions(hours=24)
 
     return "\n\n".join(
@@ -286,7 +302,7 @@ def system_prompt_snapshot() -> dict[str, Any]:
     what context Claude is getting without firing a real chat request.
     """
     policy = get_policy()
-    state = get_recent_state_snapshot()
+    state = _recent_state()
     decisions = get_recent_decisions(hours=24)
     return {
         "policy": policy.to_firestore(),

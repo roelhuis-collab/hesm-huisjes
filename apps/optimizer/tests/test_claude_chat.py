@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Iterator
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 
 import pytest
@@ -24,7 +24,7 @@ from src.optimizer.learning import (
 )
 from src.optimizer.policy import Strategy, default_policy
 from src.state import firestore as fs
-from src.state.models import Decision, SystemState
+from src.state.models import Decision, LiveView, SystemState
 
 # Reuse the in-memory Firestore fixture from conftest
 pytestmark = pytest.mark.usefixtures("fake_db")
@@ -92,14 +92,19 @@ def fake_client() -> Iterator[FakeAnthropicClient]:
 # ---------------------------------------------------------------------------
 
 
-def _seed_state(boiler: float = 52.0, indoor: float = 20.5) -> None:
-    """Write one fresh SystemState snapshot into the fake Firestore."""
-    fs.save_state_snapshot(
-        SystemState(
-            timestamp=datetime.now(),
-            pv_power=4500, house_load=800, hp_power=900, dompelaar_on=False,
-            boiler_temp=boiler, buffer_temp=38, indoor_temp=indoor, outdoor_temp=12,
-            cop=4.2, grid_import=-200.0, price_eur_kwh=0.085,
+def _seed_state(boiler: float | None = 52.0, indoor: float = 20.5, age: timedelta = timedelta(0)) -> None:
+    """Write a live view into the fake Firestore."""
+    now = datetime.now(UTC) - age
+    fs.save_live_view(
+        LiveView(
+            captured_at=now,
+            state=SystemState(
+                timestamp=now, pv_power=4500, boiler_temp=boiler, indoor_temp=indoor, price_eur_kwh=0.085
+            ),
+            sources={},
+            decision=Decision(timestamp=now, tag="NORMAL", action="x", reason="x", rationale="x"),
+            comfort_setpoint_c=20.5,
+            indoor_assumed=False,
         )
     )
 
@@ -112,9 +117,6 @@ def _seed_decision(reason: str, tag: str = "BOOST") -> None:
             action="boiler_charge",
             reason=reason,
             rationale="…",
-            boiler_target_temp=60.0,
-            dompelaar_on=False,
-            heat_pump_allowed=True,
         )
     )
 
@@ -148,7 +150,17 @@ def test_system_prompt_includes_live_state_when_present() -> None:
     prompt = ai_claude.build_system_prompt()
     assert "58 °C" in prompt           # boiler temp
     assert "21.3 °C" in prompt         # indoor
-    assert "Dompelaar: uit" in prompt
+    assert "Heat pump:  n/a" in prompt  # not measured, so never a number
+
+
+def test_system_prompt_ignores_stale_state() -> None:
+    _seed_state(boiler=58.0, age=timedelta(hours=2))
+    assert "No state snapshot available" in ai_claude.build_system_prompt()
+
+
+def test_system_prompt_shows_price() -> None:
+    _seed_state()
+    prompt = ai_claude.build_system_prompt()
     assert "€0.085/kWh" in prompt
 
 
@@ -158,12 +170,10 @@ def test_system_prompt_lists_recent_decisions_newest_first() -> None:
     fs.save_decision(Decision(
         timestamp=base, tag="COAST", action="x",
         reason="oudere reden", rationale="…",
-        boiler_target_temp=55, dompelaar_on=False, heat_pump_allowed=False,
     ))
     fs.save_decision(Decision(
         timestamp=datetime.now(), tag="BOOST", action="x",
         reason="nieuwste reden", rationale="…",
-        boiler_target_temp=60, dompelaar_on=False, heat_pump_allowed=True,
     ))
 
     prompt = ai_claude.build_system_prompt()
